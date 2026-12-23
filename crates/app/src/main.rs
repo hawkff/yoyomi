@@ -289,7 +289,8 @@ fn read(books: &[PathBuf], force: Option<RendererKind>) -> ExitCode {
 
 /// Ends the loop when the terminal closes (SIGHUP) or the system asks the
 /// reader to end (SIGTERM). A second signal ends the process at once, as
-/// without this, so a loop that hangs cannot hold it.
+/// without this, so a loop that hangs cannot hold it. The macOS window holds
+/// the loop until it closes, and saves the place then.
 fn forward_signals(events: Sender<Event>) {
     let Ok(mut signals) = Signals::new([SIGHUP, SIGTERM]) else { return };
     thread::spawn(move || {
@@ -310,12 +311,26 @@ fn run(app: &mut App, received: &Receiver<Event>, view_received: &Receiver<ViewE
     // Dropping it would show the cursor, which `restore` does, and panic on a
     // closed terminal, whose stderr takes no message either.
     let mut terminal = ManuallyDrop::new(ratatui::Terminal::new(CrosstermBackend::new(BufWriter::new(io::stdout())))?);
+    let result = turns(&mut terminal, app, received, view_received);
+    if result.is_ok() && terminal.show_cursor().is_ok() {
+        drop(ManuallyDrop::into_inner(terminal));
+    }
+    result
+}
+
+/// The event loop of `run`.
+fn turns(
+    terminal: &mut ratatui::Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
+    app: &mut App,
+    received: &Receiver<Event>,
+    view_received: &Receiver<ViewEvent>,
+) -> io::Result<()> {
     loop {
         if let Some(error) = app.input_error.take() {
             return Err(io::Error::new(error.kind(), format!("read terminal input: {error}")));
         }
         follow_size(app, crossterm::terminal::size(), cell_size(app.probed()));
-        draw::write_frame(&mut terminal, app)?;
+        draw::write_frame(terminal, app)?;
         if app.quit.is_some() || app.native.is_some() {
             return Ok(());
         }

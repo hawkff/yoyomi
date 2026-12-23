@@ -95,11 +95,12 @@ impl Tar {
 /// and older headers all carry; the `ustar` mark alone can be text of another
 /// file.
 fn is_tar(header: &[u8; 512]) -> bool {
-    // The checksum field counts as spaces in its own sum.
-    let sum: u32 = header.iter().enumerate().map(|(i, &byte)| if (148..156).contains(&i) { 32 } else { u32::from(byte) }).sum();
+    // The checksum field counts as spaces in its own sum. Some old writers
+    // summed signed bytes.
+    let sum = |value: fn(u8) -> i64| header.iter().enumerate().map(|(i, &byte)| if (148..156).contains(&i) { 32 } else { value(byte) }).sum::<i64>();
     let field = std::str::from_utf8(&header[148..156]).unwrap_or("");
     let field = field.trim_matches(|c: char| c == '\0' || c == ' ');
-    !field.is_empty() && u32::from_str_radix(field, 8).is_ok_and(|stored| stored == sum)
+    !field.is_empty() && i64::from_str_radix(field, 8).is_ok_and(|stored| stored == sum(i64::from) || stored == sum(|byte| (byte as i8).into()))
 }
 
 #[cfg(test)]
@@ -188,6 +189,20 @@ mod tests {
         let (tar, entries) = Tar::open(&fixture("nested.cbt")).unwrap().unwrap();
         tar.close();
         assert!(read(&tar, &entries[0]).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn checksums_of_signed_bytes_hold_too() {
+        let mut header = [0; 512];
+        header[..6].copy_from_slice("é.png".as_bytes());
+        let sum = |header: &[u8; 512], value: fn(u8) -> i64| header.iter().map(|&byte| value(byte)).sum::<i64>() + 8 * 32;
+        for (value, holds) in
+            [(sum(&header, i64::from), true), (sum(&header, |byte| (byte as i8).into()), true), (sum(&header, i64::from) + 1, false)]
+        {
+            let mut header = header;
+            header[148..156].copy_from_slice(format!("{value:06o}\0 ").as_bytes());
+            assert_eq!(is_tar(&header), holds, "{value}");
+        }
     }
 
     #[test]

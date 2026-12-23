@@ -227,6 +227,8 @@ mod tests {
         let image = decode(&bytes, &cancel).unwrap();
         assert!(image.pixels().all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[3] == 255));
         assert_quadrants("16-bit gray", &image, GRAY, 12);
+        // 55 of 255 in linear light.
+        assert_quadrants("linear", &decode(&fixture("linear.jxl"), &cancel).unwrap(), [[128, 128, 128, 255]; 4], 4);
     }
 
     #[test]

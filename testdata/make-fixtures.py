@@ -165,4 +165,6 @@ encode(["avifenc", "-q", "90", "-y", "400", "-d", "12"], png(16, 8, quadrant), "
 encode(["cjxl", "-d", "0"], png(16, 8, quadrant_alpha, color_type=6, extra=ROTATED), "quadrants-rotated.jxl")
 encode(["cjxl", "-d", "1", "--container=0"], png(16, 8, gray16, color_type=0, depth=16), "quadrants-gray16.jxl")
 # A flat 5700 x 5700 picture, past the limit of 32 million pixels.
+# Linear light: 55 of 255 is the middle gray 128 in sRGB.
+encode(["cjxl", "-d", "1", "-x", "color_space=RGB_D65_SRG_Rel_Lin"], b"P6\n16 8\n255\n" + bytes([55] * 3 * 128), "linear.jxl", suffix=".ppm")
 encode(["cjxl", "-d", "0", "-e", "1"], b"P5\n5700 5700\n255\n" + bytes(5700 * 5700), "huge.jxl", suffix=".pgm")

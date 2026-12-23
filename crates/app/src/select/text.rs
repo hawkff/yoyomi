@@ -1,7 +1,7 @@
 //! Hit testing on a text layer: the link under a point, the text between
 //! two points and the words a search found, in page fractions.
 
-use yoyomi_core::{Link, PageRect, TextLayer, TextLine};
+use yoyomi_core::{Link, PageRect, TextBox, TextLayer, TextLine};
 
 /// The line whose box holds a point, else the nearest; ties go to the
 /// earlier line in reading order. Lines without word boxes span the page.
@@ -89,14 +89,19 @@ pub(crate) fn select(layer: &TextLayer, from: (f64, f64), to: (f64, f64)) -> (St
 /// boxes of its runes alone.
 pub(crate) fn marks(layer: &TextLayer, term: &str) -> Vec<PageRect> {
     let lines = layer.lines.iter().map(|line| (line.text.as_str(), line.end));
-    let mut rects: Vec<PageRect> = yoyomi_search::find_in_lines(lines, term)
-        .into_iter()
-        .filter_map(|(n, runes)| {
-            let line = &layer.lines[n];
-            let (x0, x1) = span(line, runes.start, runes.end)?;
-            Some(PageRect { x0, y0: line.top, x1, y1: line.bottom })
-        })
-        .collect();
+    let mut rects = Vec::new();
+    for (n, runes) in yoyomi_search::find_in_lines(lines, term) {
+        let line = &layer.lines[n];
+        let matched = |b: &TextBox| b.index < runes.end && b.index + b.count > runes.start;
+        // Where the direction changes, runes side by side in the text can lie
+        // apart on the page, with others between them.
+        let mut boxes: Vec<&TextBox> = line.boxes.iter().collect();
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        for run in boxes.chunk_by(|a, b| matched(a) == matched(b)).filter(|run| matched(run[0])) {
+            let x1 = run.iter().fold(run[0].x1, |x1, b| x1.max(b.x1));
+            rects.push(PageRect { x0: run[0].x0, y0: line.top, x1, y1: line.bottom });
+        }
+    }
     // Two matches in one PDF word cover the same box, which would tint twice.
     rects.dedup();
     rects
@@ -104,7 +109,7 @@ pub(crate) fn marks(layer: &TextLayer, term: &str) -> Vec<PageRect> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use yoyomi_core::{LinkSpan, TextBox};
+    use yoyomi_core::LinkSpan;
 
     use super::*;
 
@@ -216,5 +221,20 @@ pub(crate) mod tests {
         let (end_x, end_y) = middle(&layer, 3, 1);
         assert_eq!(select(&layer, (x - 0.05, y), (end_x + 0.05, end_y)).0, "c1 c2\nd1 d2", "a drag in the right column");
         assert_eq!(select(&layer, (0.0, 0.0), (1.0, 1.0)).0, "a1 a2\nb1 b2\nc1 c2\nd1 d2", "columns keep the layer's order");
+    }
+
+    #[test]
+    fn marks_leave_out_the_glyphs_between_two_directions() {
+        // "abc" left to right, then three Hebrew letters right to left: the
+        // first of them stands last on the line.
+        let glyph = |index: usize, x: f64, rtl| TextBox { x0: x, x1: x + 0.1, index, count: 1, rtl };
+        let boxes = [(0, 0.1, false), (1, 0.2, false), (2, 0.3, false), (3, 0.6, true), (4, 0.5, true), (5, 0.4, true)];
+        let boxes = boxes.map(|(index, x, rtl)| glyph(index, x, rtl)).to_vec();
+        let text = "abc\u{5d0}\u{5d1}\u{5d2}".to_owned();
+        let layer = TextLayer { lines: vec![TextLine { text, top: 0.1, bottom: 0.2, end: true, boxes, links: Vec::new() }] };
+        let extents = |term: &str| marks(&layer, term).iter().map(|rect| ((rect.x0 * 10.0).round(), (rect.x1 * 10.0).round())).collect::<Vec<_>>();
+        assert_eq!(extents("c\u{5d0}"), [(3.0, 4.0), (6.0, 7.0)]);
+        assert_eq!(extents("bc"), [(2.0, 4.0)]);
+        assert_eq!(extents("\u{5d0}\u{5d1}\u{5d2}"), [(4.0, 7.0)]);
     }
 }

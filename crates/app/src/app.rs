@@ -125,6 +125,8 @@ struct Pane {
     /// The zoom and center the shown frame was rendered with; keys change
     /// `zoom` and `center` before their frame arrives.
     shown_crop: (f64, (f64, f64)),
+    /// Whether the shown frame is a right-to-left spread.
+    shown_right_to_left: bool,
     /// Under tmux, the uploads of the images `shown` draws, which a frame
     /// sends whenever it draws them anew.
     uploads: Vec<Upload>,
@@ -152,6 +154,7 @@ impl Default for Pane {
             text_top: 0,
             shown: None,
             shown_crop: (1.0, (0.5, 0.5)),
+            shown_right_to_left: false,
             uploads: Vec::new(),
             loading: false,
             chapters: None,
@@ -467,7 +470,11 @@ impl App {
             Event::InputFailed(error) => self.input_error = Some(error),
             Event::Closed => self.quit = Some(Quit::Save),
             Event::Opened { request, book } => self.on_opened(request, book),
-            Event::Recent(recent) => self.start.set(recent),
+            Event::Recent(mut recent) => {
+                // A list asked for before a book was forgotten still holds it.
+                recent.retain(|(book, _)| self.positions.get(book).is_some());
+                self.start.set(recent);
+            }
             Event::Chapters(book, chapters) => self.on_chapters(&book, chapters),
             Event::RightToLeft(book) => self.on_right_to_left(&book),
             Event::Shot(Ok(path)) => self.status = format!("saved {}", path.display()),
@@ -766,8 +773,9 @@ impl App {
             }
             reader.select.on_frame(&[shown.page, shown.page + usize::from(spread)]);
         }
-        // The views send frames of their latest request only, which the current zoom and center made.
+        // The views send frames of their latest request only, which the current zoom, center and direction made.
         pane.shown_crop = (pane.zoom, pane.center);
+        pane.shown_right_to_left = spread && pane.reads_right_to_left();
         pane.page = shown.page;
         pane.loading = false;
         pane.error = None;
@@ -1256,8 +1264,7 @@ impl App {
             && !self.webtoon
             && pane.quarter_turns == 0
         {
-            let right_to_left = self.spread_halves(i).is_some() && pane.reads_right_to_left();
-            slots = select::slots(shown, self.scene_box(i), self.rows, right_to_left, |page| self.has_layer(&reader.book, page));
+            slots = select::slots(shown, self.scene_box(i), self.rows, pane.shown_right_to_left, |page| self.has_layer(&reader.book, page));
         }
         let (zoom, center) = pane.shown_crop;
         select::View { slots, zoom, center }
@@ -1569,6 +1576,7 @@ impl App {
             Some(start::Action::Open(book)) => self.open_in(0, book.path(), None),
             Some(start::Action::Forget(book)) => {
                 self.positions.delete(&book);
+                self.start.remove(&book);
                 self.load_recent();
             }
             None => {}
@@ -2373,9 +2381,14 @@ pub(crate) mod tests {
         keys(&mut app, &digit.to_string());
         app.on_event(next(opened));
         assert_eq!(app.panes[0].page, 2);
+        // Each d takes one book, and a list from before brings none back.
         keys(&mut app, "x");
-        keys(&mut app, "d");
-        assert_eq!(app.positions.recent().len(), 1);
+        let stale = app.positions.recent();
+        app.on_event(Event::Recent(stale.clone()));
+        keys(&mut app, "dd");
+        app.on_event(Event::Recent(stale));
+        assert!(app.positions.recent().is_empty());
+        assert_eq!(app.start.key("enter"), Ok(None), "the list is empty");
     }
 
     #[test]

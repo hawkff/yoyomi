@@ -4,8 +4,8 @@ use std::slice;
 
 use image::RgbaImage;
 use jxl::api::{
-    AlphaMode, Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun,
-    JxlPixelFormat,
+    AlphaMode, Event, JxlColorEncoding, JxlColorProfile, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat, JxlTransferFunction,
 };
 
 use crate::{Cancel, Error, MAX_PAGE_PIXELS, Result, check_size};
@@ -51,7 +51,35 @@ pub(crate) fn decode(bytes: &[u8], cancel: &Cancel) -> Result<RgbaImage> {
         }
     }
     let pixels = if gray { pixels.as_chunks::<2>().0.iter().flat_map(|&[gray, alpha]| [gray, gray, gray, alpha]).collect() } else { pixels };
-    RgbaImage::from_raw(width, height, pixels).ok_or_else(|| Error::Decode("JPEG XL pixels do not fill the image".into()))
+    let mut image = RgbaImage::from_raw(width, height, pixels).ok_or_else(|| Error::Decode("JPEG XL pixels do not fill the image".into()))?;
+    if decoder.output_color_profile().is_some_and(is_linear) {
+        to_srgb(&mut image);
+    }
+    Ok(image)
+}
+
+/// jxl-rs keeps a linear profile of the file rather than turn it into sRGB.
+fn is_linear(profile: &JxlColorProfile) -> bool {
+    use JxlColorEncoding::{GrayscaleColorSpace, RgbColorSpace};
+    use JxlTransferFunction::Linear;
+    matches!(
+        profile,
+        JxlColorProfile::Simple(RgbColorSpace { transfer_function: Linear, .. } | GrayscaleColorSpace { transfer_function: Linear, .. })
+    )
+}
+
+/// Encodes linear colors with the sRGB curve.
+fn to_srgb(image: &mut RgbaImage) {
+    let curve: [u8; 256] = std::array::from_fn(|value| {
+        let linear = value as f64 / 255.0;
+        let encoded = if linear <= 0.003_130_8 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+        (encoded * 255.0).round() as u8
+    });
+    for pixel in image.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = curve[usize::from(*channel)];
+        }
+    }
 }
 
 /// Runs the decoder's tasks on scoped threads, one per core, which takes a

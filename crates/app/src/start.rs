@@ -39,6 +39,13 @@ impl Start {
         self.recent = Some(recent);
     }
 
+    /// Takes `book` off the list.
+    pub fn remove(&mut self, book: &BookKey) {
+        let mut recent = self.recent.take().unwrap_or_default();
+        recent.retain(|(listed, _)| listed != book);
+        self.set(recent);
+    }
+
     /// Handles a key of the list by its name, or returns `Err` for a key that
     /// means here what it means elsewhere.
     pub fn key(&mut self, key: &str) -> Result<Option<Action>, ()> {
@@ -88,7 +95,9 @@ impl Start {
             lines.push([("or start with yy book.cbz".into(), dim), Default::default()]);
         }
         let cols = area.width.min(64);
-        for (i, (book, at)) in recent.iter().enumerate() {
+        // A short screen scrolls the list to keep the selected book in view.
+        let rows = usize::from(area.height).saturating_sub(lines.len()).max(1);
+        for (i, (book, at)) in recent.iter().enumerate().skip((self.cursor + 1).saturating_sub(rows)).take(rows) {
             let page = if at.pages > 0 { format!("{}/{}", at.page + 1, at.pages) } else { format!("p.{}", at.page + 1) };
             let room = cols.saturating_sub(page.len() as u16 + 6);
             // Books with one title, such as a comic in two formats, show their extensions.
@@ -286,6 +295,19 @@ mod tests {
             assert_eq!(all.contains('▀'), house, "{cols}x{screen_rows}");
             assert!(cols < 40 || all.contains("> 1 Berserk v03") && all.contains("45/210"), "{all}");
             assert!(!all.contains('\x1b'));
+        }
+    }
+
+    #[test]
+    fn a_short_screen_keeps_the_selected_book_in_view() {
+        let names: Vec<String> = (1..=9).map(|i| format!("/book {i}.cbz")).collect();
+        let mut start = start(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for (downs, first, last) in [(0, 1, 6), (5, 1, 6), (3, 4, 9)] {
+            (0..downs).for_each(|_| drop(start.key("j")));
+            let all = rows(&start, 60, 8).0.join("\n");
+            let shown: Vec<usize> = (1..=9).filter(|i| all.contains(&format!("{i} book {i}"))).collect();
+            assert_eq!(shown, (first..=last).collect::<Vec<_>>(), "{all}");
+            assert!(all.contains(&format!("> {} ", start.cursor + 1)), "{all}");
         }
     }
 
