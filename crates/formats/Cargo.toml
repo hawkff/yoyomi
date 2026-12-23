@@ -13,6 +13,8 @@ yoyomi-core.workspace = true
 parking_lot.workspace = true
 rars.workspace = true
 roxmltree.workspace = true
+sevenz-rust2.workspace = true
+tar.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
