@@ -335,18 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn renders_while_the_cell_size_changes() {
-        let kitty = Kitty::new(CELL, false);
+    fn renderers_render_while_the_cell_size_changes() {
         let image = RgbaImage::new(8, 8);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let (kitty, half) = (Kitty::new(CELL, false), crate::HalfBlock::new(CELL));
+        for renderer in [&kitty as &dyn Renderer, &half] {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for i in 0..40 {
+                        renderer.set_cell_size(CellSize { w: f64::from(8 + i % 2), h: f64::from(16 + i % 2) });
+                    }
+                });
                 for i in 0..40 {
-                    kitty.set_cell_size(CellSize { w: f64::from(8 + i % 2), h: f64::from(16 + i % 2) });
+                    renderer.render(&image, ImageId(1), Grid::new(2, 2), i % 2 == 0).unwrap();
                 }
             });
-            for i in 0..40 {
-                kitty.render(&image, ImageId(1), Grid::new(2, 2), i % 2 == 0).unwrap();
-            }
-        });
+        }
     }
 }
