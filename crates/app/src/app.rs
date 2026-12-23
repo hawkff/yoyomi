@@ -1481,7 +1481,10 @@ impl App {
         self.status = search::finished(&reader.search);
         if !reader.search.hits().is_empty() && i == self.active {
             let not_searched = search::not_searched(&reader.search);
-            self.status = self.go_to_hit(true) + &not_searched;
+            // Hits in view keep the page; else the search goes to the next one.
+            let search = self.panes[i].reader.as_ref().map(|reader| &reader.search);
+            let in_view = search.and_then(|search| Some(search::at_hit(search, self.shown_pages(i).find(|page| search.hits().contains(page))?)));
+            self.status = in_view.unwrap_or_else(|| self.go_to_hit(true)) + &not_searched;
         }
     }
 

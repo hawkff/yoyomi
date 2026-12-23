@@ -64,11 +64,16 @@ pub fn not_searched(search: &Search) -> String {
 /// What `n` and `p` say when the reader has no search.
 pub const NO_SEARCH: &str = "no search — press / first";
 
+/// What the status bar says about the hit on page `hit`.
+pub fn at_hit(search: &Search, hit: usize) -> String {
+    format!("hit {} p.{} ({} total)", search.term(), hit + 1, search.hits().len())
+}
+
 /// The hit `n` (`forward`) or `p` goes to from `page` in a search with a
 /// term, with its status, or the status that says why there is none.
 pub fn hit(search: &Search, page: usize, forward: bool) -> Result<(usize, String), String> {
     match search.hit_from(page, forward) {
-        Some(hit) => Ok((hit, format!("hit {} p.{} ({} total)", search.term(), hit + 1, search.hits().len()))),
+        Some(hit) => Ok((hit, at_hit(search, hit))),
         None if search.running() => Err(format!("OCR {}/{} · no hits yet", search.scanned(), search.total())),
         None => Err(format!("no hits for {:?}", search.term())),
     }
@@ -170,6 +175,18 @@ mod tests {
         for (key, page) in [("n", 4), ("n", 2), ("p", 4), ("p", 2)] {
             keys(&mut app, key);
             assert!(app.title(0).starts_with(&format!("Text  {page}/5")), "{key}: {}", app.title(0));
+        }
+    }
+
+    #[test]
+    fn a_search_stays_on_a_page_with_a_hit() {
+        for (start, want) in [("g", 1), ("2G", 4)] {
+            let (mut app, received) = reader(&[0, 3]);
+            keys(&mut app, &format!("{start}/needle"));
+            press(&mut app, KeyCode::Enter);
+            finish(&mut app, &received);
+            assert_eq!(status(&app), format!("hit needle p.{want} (2 total)"));
+            assert!(app.title(0).starts_with(&format!("Text  {want}/5")), "{start}: {}", app.title(0));
         }
     }
 
