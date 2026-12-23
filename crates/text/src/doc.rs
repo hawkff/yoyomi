@@ -1,20 +1,15 @@
 //! Word 97-2003 documents through `antiword -x db`, whose DocBook output
 //! keeps the headings.
 
-use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
 
-use yoyomi_core::{Error, MAX_PAGE_BYTES, Result};
+use yoyomi_core::{MAX_PAGE_BYTES, Result};
+use yoyomi_formats::{file_name, run_tool};
 
 use crate::book::TextBook;
-use crate::layout::{DEPTH_ATTR, MAX_DOCUMENT_TOKENS, Package, file_name, invalid, layout_body, read_bounded};
+use crate::layout::{DEPTH_ATTR, MAX_DOCUMENT_TOKENS, Package, invalid, layout_body};
 use crate::xml::{self, Node, XHTML};
-
-const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_DIAGNOSTICS: u64 = 4 << 10;
 
 pub(crate) fn open(path: &Path) -> Result<TextBook> {
     open_with("antiword", path)
@@ -22,56 +17,12 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
 
 fn open_with(tool: &str, path: &Path) -> Result<TextBook> {
     let file = file_name(path);
-    let out = run(tool, path).map_err(|e| invalid(format!("{file}: {e}")))?;
+    let out = run_tool(Command::new(tool).args(["-x", "db"]).arg(path), MAX_PAGE_BYTES, &[]).map_err(|e| invalid(format!("{file}: {e}")))?;
     let doc = xml::parse(&out, MAX_DOCUMENT_TOKENS).map_err(|e| invalid(format!("{file}: {e}")))?;
     let body = Node { children: vec![convert(&doc, 0)], ..Node::element(XHTML, "body") };
     let layout = layout_body(&file, &mut Package::default(), body, &Default::default())?;
     let chapters = Ok(layout.chapters.clone());
     Ok(TextBook::new(path, String::new(), layout, None, chapters))
-}
-
-/// Runs `tool -x db path` and returns its output, within the page size
-/// limit and the two-minute tool timeout.
-fn run(tool: &str, path: &Path) -> Result<Vec<u8>> {
-    let failed = |message: String| Error::Tool { tool: tool.to_owned(), message };
-    let mut child = Command::new(tool)
-        .args(["-x", "db"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| if e.kind() == io::ErrorKind::NotFound { Error::Unsupported(format!("{tool} is not on PATH")) } else { Error::Io(e) })?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out = thread::spawn(move || read_bounded(stdout, MAX_PAGE_BYTES));
-    // Keep a prefix of the diagnostics and drain the rest, so stderr cannot block the tool.
-    let diagnostics = thread::spawn(move || {
-        let mut kept = Vec::new();
-        let _ = stderr.by_ref().take(MAX_DIAGNOSTICS).read_to_end(&mut kept);
-        let _ = io::copy(&mut stderr, &mut io::sink());
-        kept
-    });
-    let deadline = Instant::now() + TOOL_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let out = out.join().expect("the output reader does not panic");
-    let diagnostics = diagnostics.join().expect("the diagnostics reader does not panic");
-    let Some(status) = status else { return Err(failed(format!("gave no result within {}s", TOOL_TIMEOUT.as_secs()))) };
-    if !status.success() {
-        let message = String::from_utf8_lossy(&diagnostics).trim().chars().take(200).collect::<String>();
-        return Err(failed(if message.is_empty() { status.to_string() } else { message }));
-    }
-    out.map_err(|e| failed(e.to_string()))
 }
 
 /// Converts one DocBook element to XHTML; sections nest the heading level.
@@ -142,7 +93,7 @@ mod tests {
     #[test]
     fn a_missing_tool_is_not_on_path() {
         let missing = open_with("yoyomi-no-such-tool", Path::new(PARAGRAPHS)).err().expect("a missing tool fails").to_string();
-        assert!(missing.contains("yoyomi-no-such-tool is not on PATH"), "{missing}");
+        assert!(missing.contains("yoyomi-no-such-tool: not on PATH"), "{missing}");
     }
 
     #[test]
