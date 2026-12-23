@@ -13,7 +13,7 @@ use yoyomi_core::{
 };
 use yoyomi_render::MAX_CELLS;
 
-use crate::{Lease, Resident, Shown, Update, ViewEvent, next_source};
+use crate::{Lease, Resident, Shown, Update, ViewEvent, caught, next_source};
 
 #[cfg(test)]
 mod tests;
@@ -458,7 +458,7 @@ impl Pager {
         self.jobs.spawn(priority, &cancel.clone(), move || {
             started.store(true, Ordering::SeqCst);
             let mut claim = Claim { lease: None, resident };
-            let result = render(&book, renderer.as_ref(), &mut claim, &key, &cancel, priority == Priority::Neighbor);
+            let result = caught(|| render(&book, renderer.as_ref(), &mut claim, &key, &cancel, priority == Priority::Neighbor));
             // A closed channel drops the event, and its claim gives the id back.
             let _ = events.send(ViewEvent::new(source, Rendered { job, key, result, claim }));
         });

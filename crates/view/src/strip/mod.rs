@@ -18,7 +18,7 @@ use yoyomi_render::MAX_CELLS;
 
 use self::layout::Layout;
 use self::scaled::{Key, Piece, ScaledPages, compose};
-use crate::{Lease, Resident, Shown, Update, ViewEvent, next_source};
+use crate::{Lease, Resident, Shown, Update, ViewEvent, caught, next_source};
 
 /// How the strip shows its pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,9 +963,10 @@ impl Context {
             let (book, events, source, cancel) = (self.book.clone(), self.events.clone(), self.source, self.sizing_cancel.clone());
             self.jobs.spawn(Priority::Visible, &self.sizing_cancel, move || {
                 // A page whose size lookup fails may still decode at its own shape.
-                let result = book
-                    .page_size(page, &cancel)
-                    .or_else(|error| if error.is_cancelled() { Err(error) } else { book.page(page, &cancel).map(|pixels| pixels.dimensions()) });
+                let result = caught(|| {
+                    book.page_size(page, &cancel)
+                        .or_else(|error| if error.is_cancelled() { Err(error) } else { book.page(page, &cancel).map(|pixels| pixels.dimensions()) })
+                });
                 // The app may have dropped the receiver while it shuts down.
                 let _ = events.send(ViewEvent::new(source, Done::Size { page, result }));
             });
@@ -992,7 +993,8 @@ impl Context {
         let job_cancel = cancel.clone();
         let refuse_text = renderer.kind() == RendererKind::HalfBlock;
         self.jobs.spawn(priority, cancel, move || {
-            let result = compose(&book, &scaled, &pieces, (width, height), refuse_text, &job_cancel).and_then(|(image, errors)| {
+            let result = caught(|| {
+                let (image, errors) = compose(&book, &scaled, &pieces, (width, height), refuse_text, &job_cancel)?;
                 Ok(match grid {
                     Some(grid) => (renderer.render(&image, id, grid, false)?, errors, false),
                     None => (renderer.keep(&image, id)?, errors, image.pixels().all(|pixel| pixel[3] == 255)),

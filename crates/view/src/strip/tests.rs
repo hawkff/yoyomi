@@ -21,13 +21,15 @@ const CLEAR: [u8; 4] = [0, 0, 0, 0];
 
 /// A book of fixed pages that counts its decodes and notes the threads that
 /// read it. Page `broken` fails to decode, slowly; the size lookup of page
-/// `sizeless` fails; page `text` is laid out from text.
+/// `sizeless` fails; both panic for page `panicking`; page `text` is laid out
+/// from text.
 struct Pages {
     path: PathBuf,
     pages: Vec<Pixels>,
     invertible: Vec<bool>,
     broken: Option<usize>,
     sizeless: Option<usize>,
+    panicking: Option<usize>,
     text: Option<usize>,
     decodes: AtomicUsize,
     readers: Mutex<Vec<thread::ThreadId>>,
@@ -42,7 +44,7 @@ impl Pages {
     fn invertible(pages: Vec<RgbaImage>, invertible: Vec<bool>) -> Arc<Self> {
         let pages = pages.into_iter().map(Arc::new).collect();
         let (path, decodes, readers) = (PathBuf::from("/books/strip.cbz"), AtomicUsize::new(0), Mutex::new(Vec::new()));
-        Arc::new(Pages { path, pages, invertible, broken: None, sizeless: None, text: None, decodes, readers })
+        Arc::new(Pages { path, pages, invertible, broken: None, sizeless: None, panicking: None, text: None, decodes, readers })
     }
 
     fn broken(pages: Vec<RgbaImage>, broken: usize) -> Arc<Self> {
@@ -83,6 +85,9 @@ impl Book for Pages {
         cancel.check()?;
         self.readers.lock().push(thread::current().id());
         self.decodes.fetch_add(1, Ordering::SeqCst);
+        if self.panicking == Some(page) {
+            panic!("a decoder bug");
+        }
         if self.broken == Some(page) {
             thread::sleep(Duration::from_millis(100));
             return Err(Error::Tool { tool: "pdftoppm".into(), message: "broken page".into() });
@@ -92,6 +97,9 @@ impl Book for Pages {
 
     fn page_size(&self, page: usize, _cancel: &Cancel) -> Result<(u32, u32)> {
         self.readers.lock().push(thread::current().id());
+        if self.panicking == Some(page) {
+            panic!("a decoder bug");
+        }
         if self.sizeless == Some(page) {
             return Err(Error::Tool { tool: "pdfinfo".into(), message: "no size".into() });
         }
@@ -409,6 +417,18 @@ fn a_failing_page_decodes_once_for_the_bands_waiting_on_it() {
     assert_eq!(book.decodes.load(Ordering::SeqCst), 1, "the waiting band did not decode again");
     h.scroll(10.0);
     assert_eq!(book.decodes.load(Ordering::SeqCst), 2, "a later band tries again");
+}
+
+#[test]
+fn a_page_whose_size_lookup_and_decode_panic_reports_it() {
+    for kind in [RendererKind::Kitty, RendererKind::Sixel] {
+        let mut book = Arc::into_inner(Pages::new((0..3).map(|i| rows_page(i, 80, 100)).collect())).expect("a new book");
+        book.panicking = Some(1);
+        let mut h = harness(Arc::new(book), Recorder::new(kind, CELL), false);
+        let shown = h.show(1, 0.0, request(10, 10)).shown.expect("a frame");
+        assert_eq!(shown.errors, ["panicked: a decoder bug"], "{kind:?}");
+        assert!(!h.view().waiting, "{kind:?} scrolls on");
+    }
 }
 
 #[test]
