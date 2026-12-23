@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use yoyomi_core::{Book, Cancel, Error, Jobs, PageKind, Priority, Result};
 
-use crate::ocr::{kill_running, recognize_in, tesseract_available};
+use crate::ocr::{kill_running, recognize, tesseract_available};
 
 /// Text pages one step reads before it hands the worker back.
 const BATCH: usize = 64;
@@ -18,7 +18,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `text` folded to lower case with its words joined by single spaces, so a
 /// phrase also matches across the line breaks of a text layer or OCR output.
-pub fn searchable(text: &str) -> String {
+fn searchable(text: &str) -> String {
     text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -247,7 +247,7 @@ impl Run {
         if !tesseract_available() {
             return Err(Error::unsupported("OCR needs tesseract on PATH"));
         }
-        let text = recognize_in(&*book.page(page, &self.cancel)?, &self.cancel, &self.tesseract)?;
+        let text = recognize(&*book.page(page, &self.cancel)?, &self.cancel, &self.tesseract)?;
         self.shared.ocr.lock().unwrap_or_else(PoisonError::into_inner).insert(page, text.clone());
         Ok(text)
     }
