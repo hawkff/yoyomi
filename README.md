@@ -43,6 +43,7 @@ Yoyomi (夜読み) is Japanese for night reading.
 - [Formats](#formats)
 - [How it works](#how-it-works)
   - [Page turns](#page-turns)
+  - [Text books](#text-books)
   - [Webtoon mode](#webtoon-mode)
   - [Renderers](#renderers)
   - [Cell size](#cell-size)
@@ -350,12 +351,13 @@ default openers in the "open with" menu, write `use = ["yy", "open"]`.
 | `b` | bookmark the page, or remove its bookmark |
 | `F` | bookmarks menu |
 | `/` in menus | fuzzy filter (subsequence match) |
+| `J` / `K` in menus | one screen down / up, as `pgdown` / `pgup` |
 | `r` / `d` in bookmarks | rename / delete a bookmark |
 | `/` | search the book's text and the text layers of PDF and DJVU files; OCR the other pages with Tesseract (`YOYOMI_OCR_LANG`, default `eng`) |
 | `n` / `p` | next / previous hit |
 | `e` | open the book in the browser |
 | `f` | open the book in the native macOS window; `f` there returns to the terminal |
-| `S` | save the page as PNG (`$YOYOMI_SHOT_DIR` or the current directory) |
+| `S` | save the page as PNG (`$YOYOMI_SHOT_DIR` or the current directory); a taken name gets `-2`, `-3` and so on |
 | `R` | rotate 90° clockwise |
 | `i` | invert the active pane: text pages in books, whole pages in comics, PDF and DJVU |
 | `+` / `-` / `0` | zoom in / out / reset; in webtoon and theater mode, `+` / `-` make the glide longer / shorter |
@@ -522,6 +524,12 @@ kitty, uploads it under its own image id. Turning to it draws placeholder
 cells and sends no image data. Inside tmux the image travels with the turn,
 because tmux can drop what arrives early.
 
+### Text books
+
+yoyomi lays out a whole EPUB, FB2, DOCX or DOC file when it opens, so the
+page count and the chapter pages are exact from the first page on. It shapes
+the paragraphs on up to 8 cores, then breaks them into pages in order.
+
 ### Webtoon mode
 
 Pages scale to the width of the strip in sections of 1024 rows, and only
@@ -612,7 +620,21 @@ Three terminals need more:
 
 ## Performance
 
-These times run from the key press to the last byte of the new picture,
+Opening a book, measured from starting `yy` to the last byte of the first
+picture in kitty graphics, with the x86_64 Linux release build on 8 cores:
+
+| Book | Time |
+|---|---|
+| Comic, CBZ, 1600 × 2400 JPEG scans | 27 ms |
+| Moby Dick, EPUB, 1163 pages | 117 ms |
+| Moby Dick, FB2 | 97 ms |
+| Moby Dick, DOCX | 178 ms |
+| War and Peace, EPUB, 3206 pages | 290 ms |
+| Scans, PDF | 100 ms |
+
+On 2 cores the text books take about twice as long.
+
+The next times run from the key press to the last byte of the new picture,
 through a pty with 160 × 50 cells of 10 × 20 pixels, on 1600 × 2400 JPEG
 scans and a webtoon of 800 × 6000 pages.
 
