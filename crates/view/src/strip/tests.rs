@@ -880,6 +880,19 @@ fn a_section_holds_the_rows_of_the_page_scaled_whole() {
 }
 
 #[test]
+fn a_cancelled_section_leaves_no_slot_behind() {
+    let book = PageCache::new(Pages::new(vec![varied_page(60, 100)]));
+    let key = Key { page: 0, quarter_turns: 1, width: 100, height: 60, invert: false };
+    let (scaled, section) = (ScaledPages::default(), Section { key, index: 0 });
+    let cancel = Cancel::new();
+    cancel.cancel();
+    assert!(scaled.get(&book, section, &cancel).is_err_and(|error| error.is_cancelled()));
+    assert_eq!(scaled.slots(), 0, "no job waits for the section");
+    scaled.get(&book, section, &Cancel::new()).expect("a section");
+    assert_eq!((scaled.slots(), scaled.kept()), (1, 1));
+}
+
+#[test]
 fn a_frame_across_a_section_join_and_a_page_join_shows_every_row_once() {
     // Filled to 120 wide, page 0 grows to three times its height, past the
     // end of its first section.

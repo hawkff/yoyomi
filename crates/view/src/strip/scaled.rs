@@ -107,8 +107,15 @@ impl ScaledPages {
                     state.insert(section, rows.whole);
                 }
             }
-            // A cancelled job leaves the slot empty for the next one.
-            Err(error) if error.is_cancelled() => {}
+            // A cancelled job leaves the slot empty for the jobs waiting on
+            // it, and with none waiting drops it, so slots of sections no
+            // job finished do not pile up. The state lock keeps new waiters
+            // from cloning the slot meanwhile.
+            Err(error) if error.is_cancelled() => {
+                if kept && Arc::strong_count(&slot) == 2 {
+                    state.slots.remove(&section);
+                }
+            }
             // The jobs waiting on this slot share the failure; dropping the
             // slot lets a later request try again.
             Err(_) => {
@@ -132,6 +139,11 @@ impl ScaledPages {
     #[cfg(test)]
     pub fn scales(&self) -> usize {
         self.state.lock().scales
+    }
+
+    #[cfg(test)]
+    pub fn slots(&self) -> usize {
+        self.state.lock().slots.len()
     }
 
     #[cfg(test)]
