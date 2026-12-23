@@ -79,8 +79,9 @@ impl View {
 /// The pages of `shown` that `selectable` accepts, where the image box puts
 /// them on a screen of `screen_rows` rows; a sixel image the draw leaves out
 /// has none. A frame that starts right of the middle shows the second page
-/// of a spread; a single page sits centered and starts left of it.
-pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, selectable: impl Fn(usize) -> bool) -> Vec<Slot> {
+/// of a spread, or the first one in a `right_to_left` spread; a single page
+/// sits centered and starts left of it.
+pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, right_to_left: bool, selectable: impl Fn(usize) -> bool) -> Vec<Slot> {
     let half = image.cols.saturating_sub(1) / 2;
     let mut slots = Vec::new();
     for layer in shown.scene.layers.iter().filter(|layer| image.shows(layer, screen_rows)) {
@@ -89,7 +90,7 @@ pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, selectable
             Layer::Sixel { grid, at, .. } | Layer::Cells { grid, at, .. } => (*at, *grid),
             _ => continue,
         };
-        let page = shown.page + usize::from(at.col > half);
+        let page = shown.page + usize::from((at.col > half) != right_to_left);
         let cols = grid.cols.min(image.cols.saturating_sub(at.col));
         let rows = grid.rows.min(image.rows.saturating_sub(at.row));
         if cols > 0 && rows > 0 && selectable(page) {

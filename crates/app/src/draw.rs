@@ -39,6 +39,7 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   w              switch pane
   v              toggle split          (keeps the active pane)
   s              toggle two-page spread (single pane)
+  m              toggle right to left spreads, as manga reads (the book sets the default)
   tab            chapter menu          (book headings, ComicInfo.xml or folders)
   b              toggle bookmark on this page
   F              bookmarks menu
@@ -310,8 +311,8 @@ pub fn draw(app: &App, frame: &mut Frame) -> Vec<Paint> {
                 paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell)));
             }
             _ if app.empty(i) => center(buf, columns, middle, "no book", dim),
-            // A spread shows its loading text in its left half.
-            _ => center(buf, app.spread_halves(i).map_or(columns, |[left, _]| left), middle, "loading…", dim),
+            // A spread shows its loading text in the half of its first page.
+            _ => center(buf, app.spread_halves(i).map_or(columns, |[first, _]| first), middle, "loading…", dim),
         }
     }
     // The separator between split panes, beside the titles and bodies.
@@ -636,7 +637,7 @@ pub(crate) mod tests {
         keys(&mut app, "?");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..40).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
+        assert_eq!(rows[2], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
         assert!(rows[36].starts_with("Q              forget the positions"), "{rows:#?}");
         assert!(rows.contains(&"+ / -          zoom in / out (webtoon, theater: longer / shorter glide)".to_owned()), "{rows:#?}");
         assert!(rows.contains(&"[ / ]          theater: narrower / wider pages".to_owned()), "{rows:#?}");
@@ -831,6 +832,20 @@ pub(crate) mod tests {
         app.apply(Update { shown: Some(Shown { page: 2, scene: Scene::default(), errors: vec!["page 3: corrupt".into()] }), ..Update::default() });
         let (buf, _) = render(&app);
         assert_eq!(row(&buf, 11)[..40].trim(), "page 3: corrupt");
+
+        // Right to left, the halves trade places: the spread loads on the
+        // right, and a lone last page stands there.
+        let mut app = reader(3);
+        keys(&mut app, "sm");
+        assert_eq!(row(&render(&app).0, 11)[40..].trim(), "loading…", "a spread loads in the half of its first page");
+        let right = Layer::Text { lines: vec!["right".to_owned()].into(), at: At { col: 40, row: 0 } };
+        app.apply(shown(vec![right], vec!["page 2: corrupt".into()]));
+        let middle = row(&render(&app).0, 11);
+        assert_eq!((middle[..40].trim(), middle[40..].trim()), ("page 2: corrupt", ""));
+        keys(&mut app, "j");
+        app.apply(Update { shown: Some(Shown { page: 2, scene: Scene::default(), errors: vec!["page 3: corrupt".into()] }), ..Update::default() });
+        let middle = row(&render(&app).0, 11);
+        assert_eq!((middle[..40].trim(), middle[40..].trim()), ("", "page 3: corrupt"));
     }
 
     #[test]

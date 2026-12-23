@@ -254,14 +254,21 @@ fn slots_follow_the_frames_of_a_spread() {
     let text = Layer::Text { lines: vec!["text".to_owned()].into(), at: At::default() };
     let shown = Shown { page: 4, scene: Scene { layers: vec![kitty(0), kitty(39), text] }, errors: Vec::new() };
     assert_eq!(
-        slots(&shown, image, 24, |_| true),
+        slots(&shown, image, 24, false, |_| true),
         [Slot { page: 4, x: 1, y: 1, cols: 38, rows: 21 }, Slot { page: 5, x: 40, y: 1, cols: 38, rows: 21 }]
     );
-    assert_eq!(slots(&shown, image, 24, |page| page == 5), [Slot { page: 5, x: 40, y: 1, cols: 38, rows: 21 }]);
+    assert_eq!(slots(&shown, image, 24, false, |page| page == 5), [Slot { page: 5, x: 40, y: 1, cols: 38, rows: 21 }]);
+    // Right to left, the right half holds the first page, as does a lone last one.
+    assert_eq!(
+        slots(&shown, image, 24, true, |_| true),
+        [Slot { page: 5, x: 1, y: 1, cols: 38, rows: 21 }, Slot { page: 4, x: 40, y: 1, cols: 38, rows: 21 }]
+    );
+    let last = Shown { page: 9, scene: Scene { layers: vec![kitty(39)] }, errors: Vec::new() };
+    assert_eq!(slots(&last, image, 24, true, |_| true), [Slot { page: 9, x: 40, y: 1, cols: 38, rows: 21 }]);
     let wide = Layer::Cells { grid: Grid::new(77, 21), colors: Arc::from([]), at: At { col: 0, row: 0 } };
     let narrow = Layer::Cells { grid: Grid::new(1, 21), colors: Arc::from([]), at: At { col: 38, row: 0 } };
     let single = Shown { page: 4, scene: Scene { layers: vec![wide, narrow] }, errors: Vec::new() };
-    assert_eq!(slots(&single, image, 24, |_| true).iter().map(|slot| slot.page).collect::<Vec<_>>(), [4, 4], "a centered page");
+    assert_eq!(slots(&single, image, 24, false, |_| true).iter().map(|slot| slot.page).collect::<Vec<_>>(), [4, 4], "a centered page");
 }
 
 fn fixture(name: &str) -> PathBuf {

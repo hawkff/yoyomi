@@ -139,7 +139,9 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
     }
     let chapters = chapters(&mut pkg, &opf, &manifest, &layout);
     let title = opf.child("metadata").child("title").all_text();
-    Ok(TextBook::new(path, title, layout, pkg.zip.take(), chapters))
+    let mut book = TextBook::new(path, title, layout, pkg.zip.take(), chapters);
+    book.right_to_left = opf.child("spine").attr("page-progression-direction") == "rtl";
+    Ok(book)
 }
 
 /// Marks the files `META-INF/encryption.xml` lists; reading one fails.
