@@ -54,7 +54,7 @@ Yoyomi (夜読み) is Japanese for night reading.
 
 | Format | Read | Chapters | Search | Select text | Links | Needs |
 |---|:-:|:-:|:-:|:-:|:-:|---|
-| CBZ, CBR | ✅ | ✅ | ✅ | | | |
+| CBZ, CBR, CB7, CBT | ✅ | ✅ | ✅ | | | |
 | EPUB | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | FB2 | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | DOCX | ✅ | ✅ | ✅ | ✅ | ✅ | |
@@ -320,7 +320,7 @@ yy = [
 
 [open]
 prepend_rules = [
-  { url = "*.{cbz,cbr,epub,fb2,docx,doc,pdf,djvu,djv}", use = "yy" },
+  { url = "*.{cbz,cbr,cb7,cbt,epub,fb2,docx,doc,pdf,djvu,djv}", use = "yy" },
   { url = "*.fb2.zip", use = "yy" },
   { mime = "application/epub+zip", use = "yy" },
   { mime = "application/vnd.comicbook+zip", use = "yy" },
@@ -343,6 +343,7 @@ default openers in the "open with" menu, write `use = ["yy", "open"]`.
 | `T` | theater mode: webtoon mode with every page as wide as the pane (single pane) |
 | `[` / `]` | in theater mode, narrower / wider pages (`3[` for three steps) |
 | `s` | two-page spread (single pane) |
+| `m` | right to left, for manga: a spread shows its first page on the right |
 | `w` | switch pane |
 | `v` | split or unsplit, keeping the active pane |
 | `o` / `O` | open a book in this pane / in a split |
@@ -355,6 +356,7 @@ default openers in the "open with" menu, write `use = ["yy", "open"]`.
 | `r` / `d` in bookmarks | rename / delete a bookmark |
 | `/` | search the book's text and the text layers of PDF and DJVU files; OCR the other pages with Tesseract (`YOYOMI_OCR_LANG`, default `eng`) |
 | `n` / `p` | next / previous hit |
+| `esc` | end the search and clear its marks |
 | `e` | open the book in the browser |
 | `f` | open the book in the native macOS window; `f` there returns to the terminal |
 | `S` | save the page as PNG (`$YOYOMI_SHOT_DIR` or the current directory); a taken name gets `-2`, `-3` and so on |
@@ -365,8 +367,8 @@ default openers in the "open with" menu, write `use = ["yy", "open"]`.
 | mouse wheel | next / previous page; in webtoon mode, scroll |
 | `r` | render again |
 | `?` | help, in pages when the screen is too short for it |
-| `q` / `ctrl+c` | forget the saved positions of the open books and quit |
-| `Q` | save the positions of the open books and quit |
+| `q` / `ctrl+c` | save the positions of the open books and quit |
+| `Q` | forget the positions of the open books and quit |
 
 Search reads book text and the text layers of PDF and DJVU files. It runs
 OCR on the other pages in the background and keeps what it reads while the
@@ -376,6 +378,10 @@ scans on a machine without Tesseract. Opening another book, toggling the
 split, closing a pane or opening the macOS window cancels the search. A
 split has one search, and `n` and `p` go to the pane it ran in and make it
 active.
+
+yoyomi tints the matches yellow on the pages in view, on book and PDF pages.
+Half blocks show them reversed. DJVU and OCR hits have no word positions and
+stay unmarked, and so do webtoon and theater mode.
 
 The chapter menu reads PDF and DJVU outlines, EPUB 3 navigation and EPUB 2
 NCX tables of contents, FB2 section titles, and DOC and DOCX headings. DOCX
@@ -388,12 +394,31 @@ in the background after a book opens.
 ## Using it
 
 ```sh
-yy                   # start empty, then press o to open a book
+yy                   # list the books read last; o opens another
 yy book.cbz          # read a book
 yy a.cbz b.epub      # read two books side by side
 yy -r sixel book.pdf # force a renderer: kitty, sixel or halfblock
 yy -c *.cbz          # check books without opening the reader
 ```
+
+<p align="center">
+  <img src="docs/start.webp" width="780" alt="The start screen: a house at night with one lit window per recent book, beside the list of those books.">
+</p>
+
+`yy` alone lists the last nine books you read, with the page of each.
+`enter` or a digit opens one where you left it, and `d` takes one off the
+list and forgets its position. Each lit window of the house is a book, and
+the moon has tonight's phase.
+
+yoyomi saves your place when you quit with `q`, close the terminal, close
+the book with `x` or open another one. `Q` forgets the books that are open.
+
+Manga reads right to left. In a two-page spread (`s`), `m` puts the first
+page on the right and the next one on the left. `j`, `k` and the wheel
+still go forward and back. A comic whose ComicInfo.xml says
+`<Manga>YesAndRightToLeft</Manga>` and an EPUB whose spine says
+`page-progression-direction="rtl"` start that way. `m` overrides the book,
+and yoyomi saves the choice with the position.
 
 Positions and bookmarks live in `$XDG_CONFIG_HOME/yoyomi` (by default
 `~/.config/yoyomi`) on Linux and in `~/Library/Application Support/yoyomi`
@@ -408,7 +433,7 @@ On a wide screen a portrait page takes a narrow column. `T` turns on theater
 mode, which is webtoon mode with every page scaled to the width of the pane
 by one factor for both axes. `j` and `k` move one screen, `J` and `K` half a
 screen. `t` switches to webtoon mode in the same place, with each page at
-its own width, and `T` switches back. `Q` saves the mode with the position,
+its own width, and `T` switches back. `q` saves the mode with the position,
 and `f` takes it to the macOS window.
 
 At the full width a wide pane shows about a third of a portrait page. `[`
@@ -453,16 +478,16 @@ there to use the terminal's own selection.
 
 `f` opens the active pane's book in a fullscreen window and hands over the
 page, the webtoon or theater position, the glide time, the theater width,
-rotation, zoom, spread and inversion. `f` in the window brings them back to the
-terminal. The window draws at the screen's full resolution and, like the
-terminal, turns to pages rendered ahead. Its keys follow the terminal's:
-counts, `j`/`k`/`J`/`K`, `g`/`G` (`42G` goes to page 42), `s`, `t`, `T`,
-`[`/`]`, `R`, `i`, `+`/`-`/`0` and the arrows to pan. The mouse wheel and the
-trackpad turn pages, and a click follows a link. In webtoon and theater mode,
-keys and the wheel glide, and the strip follows the fingers on the trackpad.
-`Q` saves the positions of the open books and quits. `q` or closing the window
-forgets them and quits. On other systems, `f` reports that the window is
-unavailable.
+rotation, zoom, spread, reading direction and inversion. `f` in the window
+brings them back to the terminal. The window draws at the screen's full
+resolution and, like the terminal, turns to pages rendered ahead. Its keys
+follow the terminal's: counts, `j`/`k`/`J`/`K`, `g`/`G` (`42G` goes to page
+42), `s`, `m`, `t`, `T`, `[`/`]`, `R`, `i`, `+`/`-`/`0` and the arrows to pan.
+The mouse wheel and the trackpad turn pages, and a click follows a link. In
+webtoon and theater mode, keys and the wheel glide, and the strip follows the
+fingers on the trackpad. `q` or closing the window saves the positions of the
+open books and quits. `Q` forgets them and quits. On other systems, `f` reports
+that the window is unavailable.
 
 ## Browser reader
 
@@ -476,16 +501,18 @@ from other users.
 The server sends page images with `Cache-Control: no-store`, so the browser
 keeps none of them. A reader page left open follows its pane: after the
 pane gets another book, reload the page. The browser page lists its keys in
-the header and opens with the active pane's inversion.
+the header and opens with the active pane's inversion. A right-to-left book
+turns forward with `←` and `h`, and back with `→` and `l`.
 
 Over SSH, forward the port with `ssh -L PORT:127.0.0.1:PORT` and open the
 link from the status bar. It works once, and `e` makes a new one.
 
 ## Formats
 
-- CBZ/ZIP and CBR/RAR archives, solid and split RAR included. yoyomi tells
-  formats apart by their signature, so a file with a wrong extension still
-  opens. Comic pages follow natural order (`p2` before `p10`).
+- CBZ/ZIP, CBR/RAR, CB7/7z and CBT/tar archives, solid and split RAR and
+  solid 7z included. yoyomi tells formats apart by their signature, so a file
+  with a wrong extension still opens. Comic pages follow natural order (`p2`
+  before `p10`). Compressed tar archives (`.tar.gz`) do not open.
 - yoyomi lays EPUB text out into fixed pages with the bundled
   [Go fonts](https://github.com/golang/image/tree/master/font/gofont) (regular, bold, italic) and
   system fonts for other scripts, following the package spine and document
@@ -504,10 +531,14 @@ link from the status bar. It works once, and `e` makes a new one.
   antiword's DocBook output, which keeps headings.
 - PDF and DJVU pages render when shown, through `pdftoppm` and `ddjvu`,
   scaled to fit 2000 × 2000 pixels. `-c` only counts their pages.
-- Page images decode from JPEG, PNG, GIF, WebP and BMP.
+- Page images decode from JPEG, PNG, GIF, WebP, BMP, AVIF and JPEG XL.
+  Pictures of 10 to 16 bits show in 8. The browser reader gets JPEG XL as
+  PNG, because most browsers do not show it. AVIF pictures made of tiles, as
+  some cameras write them, do not open.
 - Decompressed page data stops at 64 MiB and page images at 32 million
-  pixels. Reaching a page in a solid RAR may decode at most 100 times the
-  archive's size on disk, all volumes counted, or 1 GiB for small archives.
+  pixels. Reaching a page in a solid RAR or 7z may decode at most 100 times
+  the archive's size on disk, all volumes counted, or 1 GiB for small
+  archives.
   ComicInfo.xml must fit in 1 MiB, and FB2 files and DOCX documents in
   32 MiB.
 - On a network share, a ZIP-based book (CBZ, EPUB, DOCX, zipped FB2) opens
