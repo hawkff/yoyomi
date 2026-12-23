@@ -35,6 +35,8 @@ pub(crate) struct TextBook {
     raster: Mutex<(FontSystem, SwashCache)>,
     /// Text layers in the order they were made.
     layers: Mutex<VecDeque<(usize, Arc<TextLayer>)>>,
+    /// An EPUB spine's `page-progression-direction="rtl"`.
+    pub(crate) right_to_left: bool,
     closed: Cancel,
 }
 
@@ -58,6 +60,7 @@ impl TextBook {
             zip: Mutex::new(zip),
             raster: Mutex::new((fonts, SwashCache::new())),
             layers: Mutex::new(VecDeque::new()),
+            right_to_left: false,
             closed: Cancel::new(),
         }
     }
@@ -257,6 +260,11 @@ impl Book for TextBook {
     fn chapters(&self, cancel: &Cancel) -> Result<Vec<Chapter>> {
         cancel.check()?;
         self.chapters.clone().map_err(Error::Format)
+    }
+
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        cancel.check()?;
+        Ok(self.right_to_left)
     }
 
     fn text_layer(&self, page: usize, cancel: &Cancel) -> Result<Option<Arc<TextLayer>>> {

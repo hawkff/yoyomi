@@ -85,7 +85,7 @@ pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
     }
     pages.sort_by(|a, b| natsort::natural_cmp(&a.name, &b.name));
     let title = path.file_stem().map_or_else(|| file_name.clone(), |stem| stem.to_string_lossy().into_owned());
-    let comic = Comic { path: path.to_path_buf(), title, archive, pages, comic_info, closed: Cancel::new() };
+    let comic = Comic { path: path.to_path_buf(), title, archive, pages, comic_info, comic_info_xml: Mutex::new(None), closed: Cancel::new() };
     Ok(Some(Opened::Book(Arc::new(comic))))
 }
 
@@ -109,10 +109,26 @@ struct Comic {
     archive: Archive,
     pages: Vec<Entry>,
     comic_info: Option<Entry>,
+    /// ComicInfo.xml once read. The outline and the reading direction both
+    /// come from it, and in a solid RAR a second read decodes the archive
+    /// up to it again.
+    comic_info_xml: Mutex<Option<Arc<[u8]>>>,
     closed: Cancel,
 }
 
 impl Comic {
+    /// The bytes of ComicInfo.xml, read on the first call, or `None` when
+    /// the archive has none.
+    fn comic_info(&self, cancel: &Cancel) -> Result<Option<Arc<[u8]>>> {
+        let Some(entry) = &self.comic_info else { return Ok(None) };
+        if let Some(xml) = self.comic_info_xml.lock().clone() {
+            return Ok(Some(xml));
+        }
+        let xml: Arc<[u8]> = self.read(entry, MAX_METADATA_BYTES, cancel)?.into();
+        *self.comic_info_xml.lock() = Some(xml.clone());
+        Ok(Some(xml))
+    }
+
     /// The bytes of `entry`, failing past `limit` bytes.
     fn read(&self, entry: &Entry, limit: usize, cancel: &Cancel) -> Result<Vec<u8>> {
         cancel.check()?;
@@ -186,14 +202,22 @@ impl Book for Comic {
 
     /// ComicInfo.xml bookmarks, or else one chapter per folder of pages.
     fn chapters(&self, cancel: &Cancel) -> Result<Vec<Chapter>> {
-        if let Some(entry) = &self.comic_info {
-            let bookmarks = chapters::comic_info(&self.read(entry, MAX_METADATA_BYTES, cancel)?, self.pages.len())?;
+        if let Some(xml) = self.comic_info(cancel)? {
+            let bookmarks = chapters::comic_info(&xml, self.pages.len())?;
             if !bookmarks.is_empty() {
                 return Ok(bookmarks);
             }
         }
         cancel.check()?;
         Ok(chapters::folders(self.pages.iter().map(|page| page.name.as_str())))
+    }
+
+    /// ComicInfo.xml's `<Manga>YesAndRightToLeft</Manga>`.
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        match self.comic_info(cancel)? {
+            Some(xml) => chapters::right_to_left(&xml),
+            None => Ok(false),
+        }
     }
 
     fn encoded(&self, page: usize, cancel: &Cancel) -> Result<Encoded> {
@@ -210,6 +234,7 @@ impl Book for Comic {
 
     fn close(&self) {
         self.closed.cancel();
+        *self.comic_info_xml.lock() = None;
         match &self.archive {
             Archive::Zip(zip) => *zip.lock() = None,
             Archive::Rar(rar) => rar.close(),
@@ -288,6 +313,7 @@ mod tests {
             archive: Archive::Zip(Mutex::new(Some(zip))),
             pages: vec![page],
             comic_info: None,
+            comic_info_xml: Mutex::new(None),
             closed: Cancel::new(),
         });
         let Archive::Zip(zip) = &comic.archive else { unreachable!() };
@@ -516,5 +542,22 @@ mod tests {
         let huge = vec![b' '; MAX_METADATA_BYTES + 1];
         let book = open_book(&write_zip(dir.path(), "metadata.cbz", &[("page.png", &page), ("ComicInfo.xml", &huge)]));
         assert!(matches!(book.chapters(&Cancel::new()), Err(Error::Limit(_))));
+        assert!(matches!(book.right_to_left(&Cancel::new()), Err(Error::Limit(_))));
+    }
+
+    #[test]
+    fn comic_info_sets_the_reading_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = png(2, 2);
+        let info = br#"<ComicInfo><Manga>YesAndRightToLeft</Manga><Pages><Page Image="0" Bookmark="Start"/></Pages></ComicInfo>"#;
+        let book = open_book(&write_zip(dir.path(), "manga.cbz", &[("page.png", &page), ("ComicInfo.xml", info)]));
+        assert!(book.right_to_left(&Cancel::new()).unwrap());
+        assert_eq!(book.chapters(&Cancel::new()).unwrap().len(), 1, "the outline reads the same file");
+        let book =
+            open_book(&write_zip(dir.path(), "yes.cbz", &[("page.png", &page), ("ComicInfo.xml", b"<ComicInfo><Manga>Yes</Manga></ComicInfo>")]));
+        assert!(!book.right_to_left(&Cancel::new()).unwrap());
+        assert!(!open_book(&fixture("nested.cbz")).right_to_left(&Cancel::new()).unwrap());
+        let book = open_book(&write_zip(dir.path(), "plain.cbz", &[("page.png", &page)]));
+        assert!(!book.right_to_left(&Cancel::new()).unwrap());
     }
 }

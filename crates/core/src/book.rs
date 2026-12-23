@@ -142,6 +142,14 @@ pub trait Book: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether the book says it reads right to left, so a spread puts its
+    /// first page on the right. Comics read it from their metadata, which
+    /// may take a while, so the reader asks in the background.
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        cancel.check()?;
+        Ok(false)
+    }
+
     /// The selectable text of `page`, when the page has any.
     fn text_layer(&self, page: usize, cancel: &Cancel) -> Result<Option<Arc<TextLayer>>> {
         let _ = page;

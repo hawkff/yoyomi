@@ -142,6 +142,16 @@ fn epub_spine_orders_pages_and_text() {
 }
 
 #[test]
+fn an_rtl_spine_reads_right_to_left() {
+    assert!(!open_epub(&epub_fixture()).unwrap().right_to_left(&cancel()).unwrap());
+    for (direction, rtl) in [("rtl", true), ("ltr", false), ("default", false)] {
+        let mut entries = epub_fixture();
+        replace(&mut entries, "OPS/book.opf", "<spine>", &format!(r#"<spine page-progression-direction="{direction}">"#));
+        assert_eq!(open_epub(&entries).unwrap().right_to_left(&cancel()).unwrap(), rtl, "{direction}");
+    }
+}
+
+#[test]
 fn epub_pictures_take_pages_in_document_order() {
     let mut entries = epub_fixture();
     replace(&mut entries, "OPS/book.opf", "</manifest>", r#"<item id="picture" href="images/panel%201" media-type="image/png"/></manifest>"#);
