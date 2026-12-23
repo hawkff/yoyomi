@@ -56,15 +56,6 @@ impl PageCache {
         self.state.lock().pages.get(&page).cloned()
     }
 
-    /// Whether the cache can hold the pages in `shown` together with as many
-    /// pixels again for the pages after them. Pages too large for that would
-    /// push the shown ones out, and every pan or zoom would decode them again.
-    pub fn room_to_preload(&self, shown: &[usize]) -> bool {
-        let state = self.state.lock();
-        let pixels: u64 = shown.iter().filter_map(|page| state.pages.get(page)).map(pixel_count).sum();
-        2 * pixels <= Self::MAX_PIXELS
-    }
-
     fn load(&self, page: usize, cancel: &Cancel) -> Result<Pixels> {
         let mut state = self.state.lock();
         let mut waited = None;
@@ -358,9 +349,6 @@ mod tests {
         }
         assert!(cache.cached(0).is_none());
         assert!(cache.cached(1).is_some() && cache.cached(2).is_some());
-        assert!(cache.room_to_preload(&[2]), "one shown page leaves room for one more");
-        assert!(!cache.room_to_preload(&[1, 2]), "two shown pages leave no room for two more");
-        assert!(cache.room_to_preload(&[19]), "pages the cache does not hold take no room");
     }
 
     #[test]
