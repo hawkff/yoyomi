@@ -17,7 +17,7 @@ fn check_reports_every_fixture() {
         ("nested.cb7", "OK (5 pages;"),
         ("nested.cbt", "OK (5 pages;"),
         ("nested.cbz", "OK (5 pages;"),
-        ("paragraphs.doc", if antiword { "OK (1 pages;" } else { "antiword is not on PATH" }),
+        ("paragraphs.doc", if antiword { "OK (1 pages;" } else { "antiword: not on PATH" }),
         ("solid-bmp.cbr", "OK (3 pages;"),
         ("solid.cbr", "OK (3 pages;"),
         // The split volumes test volume chaining and hold no images.
