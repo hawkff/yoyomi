@@ -391,9 +391,8 @@ impl Pager {
 
     /// Renders the next page or spread, then the previous one, unless their
     /// frames pass `max_frames` or their pages would push the shown ones out
-    /// of the page cache. As in
-    /// `PageCache::room_to_preload`, each set of neighbors counts as many
-    /// pixels as the shown pages.
+    /// of the page cache. Each set of neighbors counts as many pixels as the
+    /// shown pages.
     fn ready_neighbors(&mut self, request: &PageRequest, shown: &[usize]) {
         let pixels: u64 =
             shown.iter().filter_map(|&page| self.book.cached(page)).map(|page| u64::from(page.width()) * u64::from(page.height())).sum();
