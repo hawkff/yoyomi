@@ -119,7 +119,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn middle(layer: &TextLayer, line: usize, word: usize) -> (f64, f64) {
+    /// The middle of word `word` of line `line`.
+    pub(crate) fn middle(layer: &TextLayer, line: usize, word: usize) -> (f64, f64) {
         let (line, b) = (&layer.lines[line], layer.lines[line].boxes[word]);
         ((b.x0 + b.x1) / 2.0, (line.top + line.bottom) / 2.0)
     }

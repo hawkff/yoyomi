@@ -9,6 +9,7 @@ use yoyomi_core::{At, PageKind, Pixels, RgbaImage, Scene};
 use yoyomi_formats::Opened;
 use yoyomi_render::Kitty;
 
+use super::text::tests::middle;
 use super::*;
 use crate::app::tests::{app_with, deliver as open_in, keys, run_views};
 use crate::app::{App, Event as AppEvent};
@@ -284,20 +285,16 @@ fn pdf_text_layers_select_and_link() {
     for name in ["linked.pdf", "cropped.pdf"] {
         let Ok(Opened::Book(book)) = yoyomi_formats::open(&fixture(name)) else { panic!("{name} did not open") };
         let layer = book.text_layer(0, &Cancel::new()).unwrap().unwrap();
-        let middle = |line: usize, word: usize| {
-            let (line, b) = (&layer.lines[line], layer.lines[line].boxes[word]);
-            ((b.x0 + b.x1) / 2.0, (line.top + line.bottom) / 2.0)
-        };
-        let ((x, y), (page_x, page_y)) = (middle(1, 0), middle(2, 1));
+        let ((x, y), (page_x, page_y)) = (middle(&layer, 1, 0), middle(&layer, 2, 1));
         assert_eq!(link_at(&layer, x, y), Some(&Link::Url("https://example.com/a?utm_source=pdf".into())), "{name}");
         assert_eq!(link_at(&layer, page_x, page_y), Some(&Link::Page(1)), "{name}");
-        let (x, y) = middle(0, 0);
+        let (x, y) = middle(&layer, 0, 0);
         assert_eq!(link_at(&layer, x, y), None, "{name}: plain words");
         let (text, rects) = select(&layer, (0.0, 0.0), (1.0, 1.0));
         assert_eq!(text, "Hello reader\nvisit example\nnext page", "{name}");
         assert_eq!(rects.len(), 3);
         assert!(rects[0].x0 > 0.0 && rects[0].y1 > rects[0].y0 && rects[2].y1 <= 1.0, "{name}: {rects:?}");
-        let (x, y) = middle(0, 1);
+        let (x, y) = middle(&layer, 0, 1);
         assert_eq!(select(&layer, (x - 0.05, y), (1.0, 1.0)).0, "reader\nvisit example\nnext page", "{name}");
         let second = book.text_layer(1, &Cancel::new()).unwrap().unwrap();
         assert_eq!(select(&second, (0.0, 0.0), (1.0, 1.0)).0, "Second");
@@ -529,13 +526,9 @@ fn the_pane_under_the_pointer_takes_the_mouse() {
 #[test]
 fn native_links_come_from_the_text_layer_without_tracking() {
     let layer = text::tests::page();
-    let middle = |line: usize, word: usize| {
-        let (line, b) = (&layer.lines[line], layer.lines[line].boxes[word]);
-        ((b.x0 + b.x1) / 2.0, (line.top + line.bottom) / 2.0)
-    };
-    let (x, y) = middle(1, 0);
+    let (x, y) = middle(&layer, 1, 0);
     assert_eq!(native_link(&TextBook, 0, x, y), Some(Link::Url("https://example.com/a".into())));
-    let (x, y) = middle(2, 1);
+    let (x, y) = middle(&layer, 2, 1);
     assert_eq!(native_link(&TextBook, 0, x, y), Some(Link::Page(1)));
     assert_eq!(native_link(&TextBook, 1, x, y), None, "a page without a text layer");
 }
