@@ -295,19 +295,21 @@ fn pad(text: String, cols: usize) -> String {
 /// match.
 fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
     let query: Vec<char> = query.to_lowercase().chars().collect();
-    let (mut first, mut last, mut matched) = (None, 0, 0);
-    for (i, c) in text.to_lowercase().chars().enumerate() {
-        if matched < query.len() && c == query[matched] {
-            first = first.or(Some(i));
-            last = i;
-            matched += 1;
+    let Some(&head) = query.first() else { return Some(0) };
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    // The greedy match from each start where the query begins. A start that
+    // cannot finish, or that alone scores worse than the best, ends the search.
+    let mut best: Option<usize> = None;
+    for first in (0..text.len()).filter(|&i| text[i] == head) {
+        if best.is_some_and(|best| first >= best) {
+            break;
         }
+        let next = |at: usize, want: &char| Some(at + 1 + text[at + 1..].iter().position(|c| c == want)?);
+        let Some(last) = query[1..].iter().try_fold(first, next) else { break };
+        let score = (last - first + 1 - query.len()) * 4 + first;
+        best = Some(best.map_or(score, |best| best.min(score)));
     }
-    if matched < query.len() {
-        return None;
-    }
-    let Some(first) = first else { return Some(0) };
-    Some((last - first + 1 - query.len()) * 4 + first)
+    best
 }
 
 #[cfg(test)]
@@ -337,6 +339,7 @@ mod tests {
         assert_eq!(fuzzy_score("LAST", "the last"), Some(4));
         assert_eq!(fuzzy_score("lt", "last"), Some(8));
         assert_eq!(fuzzy_score("ab", "ba"), None);
+        assert_eq!(fuzzy_score("ep", "Chapter: Epilogue"), Some(9), "the most compact match, not the first");
         let items =
             ["alpha beta", "abc", "xab"].map(|label| Item { label: label.into(), detail: String::new(), page: 0, book: None, name: String::new() });
         let mut menu = Menu::new(Kind::Chapters, String::new(), items.to_vec(), 0);
