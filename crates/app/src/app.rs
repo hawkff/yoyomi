@@ -611,16 +611,6 @@ impl App {
         if self.webtoon { self.image_box(i) } else { self.body_box(i) }
     }
 
-    fn grid(&self, i: usize) -> Grid {
-        let image = self.image_box(i);
-        Grid::new(image.cols, image.rows)
-    }
-
-    /// Asks the view in use for the active pane's current state.
-    fn show(&mut self) {
-        self.show_pane(self.active);
-    }
-
     fn show_all(&mut self) {
         for i in 0..self.pane_count() {
             self.show_pane(i);
@@ -661,7 +651,8 @@ impl App {
     fn strip_request(&self, i: usize) -> StripRequest {
         let pane = &self.panes[i];
         let fill = self.theater.then_some(self.settings.theater_width);
-        StripRequest { grid: self.grid(i), quarter_turns: pane.quarter_turns, invert: pane.invert, fill }
+        let image = self.image_box(i);
+        StripRequest { grid: Grid::new(image.cols, image.rows), quarter_turns: pane.quarter_turns, invert: pane.invert, fill }
     }
 
     /// Shows the strip of the active pane, the only one in webtoon mode.
@@ -861,7 +852,7 @@ impl App {
                     return;
                 }
                 self.spread = !self.spread;
-                self.show();
+                self.show_pane(active);
             }
             "t" => self.toggle_strip(false),
             "T" => self.toggle_strip(true),
@@ -884,12 +875,17 @@ impl App {
                 let (mode, leave) = self.strip_mode();
                 self.status = format!("split is unavailable in {mode} mode ({leave} to leave)");
             }
-            "v" => self.toggle_split(),
-            "O" => {
+            // Unsplitting keeps the active pane.
+            "v" if self.split => self.close_pane(1 - active),
+            // Splitting picks a book for the right pane, which `v` makes active.
+            "v" | "O" => {
                 if !self.split {
                     self.cancel_searches();
                     self.split = true;
                     self.relayout();
+                }
+                if key == "v" {
+                    self.active = 1;
                 }
                 self.pick(1);
             }
@@ -948,7 +944,7 @@ impl App {
             {
                 reader.strip.clear();
             }
-            self.show();
+            self.show_pane(active);
         }
     }
 
@@ -963,9 +959,7 @@ impl App {
             return;
         }
         self.settings.theater_width = next;
-        if let Some(place) = self.panes[self.active].reader.as_ref().map(|reader| kept_place(&reader.strip)) {
-            self.show_strip_again(place);
-        }
+        self.show_pane(self.active);
     }
 
     /// Where the renderer slides, drops the pager's frames, which page mode
@@ -995,7 +989,7 @@ impl App {
         let pane = &mut self.panes[self.active];
         if pane.reader.is_some() {
             change(pane);
-            self.show();
+            self.show_pane(self.active);
         }
     }
 
@@ -1063,7 +1057,13 @@ impl App {
             self.status = "this terminal moves the page in jumps".to_owned();
             return;
         }
-        self.settings.glide_ms = self.settings.glide_ms.saturating_add_signed(step).min(Settings::MAX_GLIDE_MS);
+        self.set_glide(self.settings.glide_ms.saturating_add_signed(step));
+    }
+
+    /// Makes every strip glide for `ms` milliseconds, at most
+    /// `Settings::MAX_GLIDE_MS`, and keeps the time for the settings.
+    fn set_glide(&mut self, ms: u16) {
+        self.settings.glide_ms = ms.min(Settings::MAX_GLIDE_MS);
         let glide = self.glide();
         for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
             reader.strip.set_glide(glide);
@@ -1102,7 +1102,7 @@ impl App {
                 "down" => pane.text_top = (pane.text_top + step).min(total.saturating_sub(rows)),
                 _ => return,
             }
-            self.show();
+            self.show_pane(i);
             return;
         }
         if self.panes[i].zoom <= 1.001 {
@@ -1273,12 +1273,20 @@ impl App {
     fn native_state(&self) -> Option<(Arc<PageCache>, yoyomi_native::State)> {
         let pane = &self.panes[self.active];
         let reader = pane.reader.as_ref()?;
-        let at = if self.webtoon { reader.strip.position() } else { StripPosition { page: pane.page, offset: 0.0 } };
-        let (quarter_turns, zoom, center, invert) = (pane.quarter_turns, pane.zoom, pane.center, pane.invert);
-        let (webtoon, theater, spread) = (self.webtoon, self.theater, self.spread && !self.split);
-        let (glide_ms, theater_width) = (self.settings.glide_ms, self.settings.theater_width);
-        let (page, offset) = (at.page, at.offset);
-        let state = yoyomi_native::State { page, offset, webtoon, theater, quarter_turns, zoom, center, spread, invert, glide_ms, theater_width };
+        let StripPosition { page, offset } = if self.webtoon { reader.strip.position() } else { StripPosition { page: pane.page, offset: 0.0 } };
+        let state = yoyomi_native::State {
+            page,
+            offset,
+            webtoon: self.webtoon,
+            theater: self.theater,
+            quarter_turns: pane.quarter_turns,
+            zoom: pane.zoom,
+            center: pane.center,
+            spread: self.spread && !self.split,
+            invert: pane.invert,
+            glide_ms: self.settings.glide_ms,
+            theater_width: self.settings.theater_width,
+        };
         Some((reader.book.clone(), state))
     }
 
@@ -1302,12 +1310,8 @@ impl App {
             }
         };
         let state = outcome.state;
-        self.settings.glide_ms = state.glide_ms.min(Settings::MAX_GLIDE_MS);
         self.settings.theater_width = state.theater_width.clamp(Settings::MIN_THEATER_WIDTH, 100);
-        let glide = self.glide();
-        for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
-            reader.strip.set_glide(glide);
-        }
+        self.set_glide(state.glide_ms);
         match outcome.action {
             yoyomi_native::Action::Return => self.native_return(state),
             yoyomi_native::Action::Save => {
@@ -1432,29 +1436,6 @@ impl App {
     }
 
     // ---- panes, the picker and the menus ---------------------------------------
-
-    /// `v`: unsplitting keeps the active pane; splitting moves to the right
-    /// pane and picks a book for it when empty.
-    fn toggle_split(&mut self) {
-        self.cancel_searches();
-        if self.split {
-            if self.active == 1 {
-                self.panes[0] = mem::take(&mut self.panes[1]);
-            } else {
-                self.panes[1] = Pane::default();
-            }
-            self.split = false;
-            self.active = 0;
-        } else {
-            self.split = true;
-            self.active = 1;
-            if self.panes[1].reader.is_none() {
-                self.pick(1);
-            }
-        }
-        self.serve_books();
-        self.relayout();
-    }
 
     /// `x`: closes the book in pane `i`; a split becomes one pane.
     fn close_pane(&mut self, i: usize) {
@@ -1744,10 +1725,8 @@ impl App {
         if let (Some(Quit::Save), Some((position, key))) = (self.quit, native) {
             self.positions.set(&key, position);
         }
-        let result = match self.quit {
-            Some(Quit::Save) => self.positions.save().err().map(|error| format!("save progress: {error}")),
-            _ => self.positions.save().err().map(|error| format!("clear progress: {error}")),
-        };
+        let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
+        let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));
         drop(readers);
         self.jobs.shutdown();
         result.or(settings)
@@ -1774,13 +1753,13 @@ fn pdf_in_head(path: &Path) -> bool {
     fs::File::open(path).and_then(|file| file.take(1024).read_to_end(&mut head)).is_ok() && head.windows(5).any(|window| window == b"%PDF-")
 }
 
-/// Rows one scroll moves: `fraction` of the viewport, at least one row.
 /// What a strip keeps when it shows again: its position, the rows of
 /// scrolling still to run and the fraction of a row kept for the next scroll.
 fn kept_place(strip: &Strip) -> (StripPosition, f64, f64) {
     (strip.position(), strip.pending(), strip.carry())
 }
 
+/// Rows one scroll moves: `fraction` of the viewport, at least one row.
 fn scroll_distance(viewport_rows: u16, fraction: f64) -> f64 {
     (f64::from(viewport_rows) * fraction).max(1.0)
 }

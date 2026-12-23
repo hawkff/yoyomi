@@ -12,6 +12,7 @@ use ratatui::text::Span;
 use ratatui::{Frame, Terminal};
 use yoyomi_core::{At, CellSize, Grid, ImageId, Layer, Rgb, Scene, Upload, cells_for};
 use yoyomi_render::{MAX_CELLS, place, placeholder, unplace};
+use yoyomi_view::Shown;
 
 use crate::app::{App, ImageBox};
 use crate::search;
@@ -152,13 +153,10 @@ fn place_slices(out: &mut impl Write, placed: &mut Vec<Placement>, placements: V
 /// The kitty slices of the scenes `draw` draws that fit their image box. A
 /// scene drawn for a larger box waits for its render.
 fn placements(app: &App) -> Vec<Placement> {
-    if app.help || app.pick_for.is_some() || app.menu.is_some() {
-        return Vec::new();
-    }
     let cell = app.cell();
     let mut placements = Vec::new();
-    for i in (0..app.pane_count()).filter(|&i| app.body_errors(i).is_empty()) {
-        let (Some(shown), image) = (app.shown(i), app.scene_box(i)) else { continue };
+    for (i, shown) in drawn_scenes(app) {
+        let image = app.scene_box(i);
         for layer in &shown.scene.layers {
             let Layer::KittySlice { id, left, width, top, height, at, offset } = *layer else { continue };
             // A pixel of slack for cells of a fractional size.
@@ -190,11 +188,15 @@ fn cell_at(px: u32, size: f64) -> (u16, u32) {
 
 /// The kitty images of the scenes `draw` draws.
 fn drawn_images(app: &App) -> Vec<ImageId> {
-    if app.help || app.pick_for.is_some() || app.menu.is_some() {
-        return Vec::new();
-    }
-    let scenes = (0..app.pane_count()).filter(|&i| app.body_errors(i).is_empty()).filter_map(|i| app.shown(i));
-    scenes.flat_map(|shown| kitty_ids(&shown.scene)).collect()
+    drawn_scenes(app).flat_map(|(_, shown)| kitty_ids(&shown.scene)).collect()
+}
+
+/// The panes whose scenes `draw` draws, with their scenes: none under an
+/// overlay, and none in place of an error.
+fn drawn_scenes(app: &App) -> impl Iterator<Item = (usize, &Shown)> {
+    let overlay = app.help || app.pick_for.is_some() || app.menu.is_some();
+    let panes = if overlay { 0 } else { app.pane_count() };
+    (0..panes).filter(|&i| app.body_errors(i).is_empty()).filter_map(|i| Some((i, app.shown(i)?)))
 }
 
 /// The kitty images `scene` draws.
