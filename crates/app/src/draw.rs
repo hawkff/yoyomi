@@ -4,9 +4,11 @@
 use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::{Buffer, Cell, CellDiffOption};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::{Frame, Terminal};
@@ -19,6 +21,9 @@ use crate::search;
 
 /// The shortcut tips on the right of the status bar.
 const TIPS: &str = "j/k page e in-browser s spread R rotate tab chapters  ? help  q quit ";
+
+/// The tips on the start screen.
+const START_TIPS: &str = "enter open  o browse  d remove  ? help  q quit ";
 
 const HELP: &str = "\
 yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)
@@ -269,6 +274,12 @@ pub fn draw(app: &App, frame: &mut Frame) -> Vec<Paint> {
         menu.draw(buf, area);
         return Vec::new();
     }
+    if app.on_start() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        app.start.draw(buf, Rect { height: area.height.saturating_sub(1), ..area }, now);
+        status(buf, app, area.height.saturating_sub(1), area.width);
+        return Vec::new();
+    }
     let (body_top, body_rows) = if app.zen { (0, area.height) } else { (1, area.height.saturating_sub(2)) };
     let dim = Style::new().add_modifier(Modifier::DIM);
     if !app.zen || app.search_line.is_some() {
@@ -424,9 +435,10 @@ fn status(buf: &mut Buffer, app: &App, y: u16, cols: u16) {
         return;
     }
     let left = safe_text(&app.status_left());
-    let gap = usize::from(cols).checked_sub(width(&left) + width(TIPS)).filter(|&gap| gap >= 1);
+    let tips = if app.on_start() { START_TIPS } else { TIPS };
+    let gap = usize::from(cols).checked_sub(width(&left) + width(tips)).filter(|&gap| gap >= 1);
     let line = match gap {
-        Some(gap) => format!("{left}{}{TIPS}", " ".repeat(gap)),
+        Some(gap) => format!("{left}{}{tips}", " ".repeat(gap)),
         None => truncate(&left, cols),
     };
     buf.set_stringn(0, y, line, usize::from(cols), Style::new().add_modifier(Modifier::DIM));

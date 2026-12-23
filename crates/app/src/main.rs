@@ -3,7 +3,7 @@
 //! ```text
 //! yy one.cbz            read one book
 //! yy one.cbz two.cbr    split screen, two books side by side
-//! yy                    start with an empty pane; press o to open
+//! yy                    list the books read last; o opens a file
 //! yy -c book ...        check books and exit
 //! ```
 
@@ -16,6 +16,7 @@ mod picker;
 mod search;
 mod select;
 mod shot;
+mod start;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -52,7 +53,7 @@ yy reads comics and books in the terminal.
 usage:
   yy [flags] [book [book2]]   one book, or two side by side
   yy -c book [book ...]       check books and exit
-  yy                          start empty; press o to open a file
+  yy                          list the books read last; o opens a file
 
 formats: .cbz/.zip, .cbr/.rar, .epub, .fb2/.fb2.zip, .docx (built in);
          .pdf (poppler), .djvu (djvulibre), .doc (antiword);

@@ -26,6 +26,7 @@ use crate::picker::{Picked, Picker};
 use crate::search::{self, LineKey};
 use crate::select::{self, Outcome, Select};
 use crate::shot;
+use crate::start::{self, MAX_RECENT, Start};
 
 const ZOOM_STEP: f64 = 1.25;
 const ZOOM_MAX: f64 = 8.0;
@@ -49,6 +50,8 @@ pub enum Event {
         request: u64,
         book: Result<Arc<dyn Book>, String>,
     },
+    /// The books the start screen lists.
+    Recent(Vec<(BookKey, Position)>),
     /// The outline of an open book, or why it could not be read.
     Chapters(Arc<PageCache>, Result<Vec<Chapter>, String>),
     /// Where a screenshot went, or why it failed.
@@ -218,6 +221,7 @@ pub struct App {
     /// The chapter or bookmark menu on screen.
     pub menu: Option<Menu>,
     pub picker: Picker,
+    pub start: Start,
     /// The pane the picker on screen opens a book in.
     pub pick_for: Option<usize>,
     count: String,
@@ -286,6 +290,7 @@ impl App {
             help_page: 0,
             menu: None,
             picker: Picker::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
+            start: Start::default(),
             pick_for: None,
             count: String::new(),
             status: String::new(),
@@ -308,6 +313,9 @@ impl App {
     /// Opens up to two books, side by side when there are two.
     pub fn open_books(&mut self, books: &[PathBuf]) {
         self.split = books.len() > 1;
+        if books.is_empty() {
+            self.load_recent();
+        }
         for (i, book) in books.iter().take(2).enumerate() {
             self.open_in(i, book, None);
         }
@@ -371,6 +379,7 @@ impl App {
             self.close_overlay();
         }
         self.cancel_searches();
+        self.keep_place(i);
         let name = mem::take(&mut self.panes[i].name);
         self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, ..Pane::default() };
         self.pin_shown();
@@ -435,6 +444,7 @@ impl App {
             Event::Input(_) => {}
             Event::InputFailed(error) => self.input_error = Some(error),
             Event::Opened { request, book } => self.on_opened(request, book),
+            Event::Recent(recent) => self.start.set(recent),
             Event::Chapters(book, chapters) => self.on_chapters(&book, chapters),
             Event::Shot(Ok(path)) => self.status = format!("saved {}", path.display()),
             Event::Shot(Err(error)) => self.status = format!("screenshot failed: {error}"),
@@ -801,7 +811,7 @@ impl App {
             self.pick_key(&name);
         } else if self.menu.is_some() {
             self.menu_key(&name);
-        } else {
+        } else if !(self.on_start() && self.start_key(&name)) {
             self.press(&name);
         }
     }
@@ -1432,6 +1442,7 @@ impl App {
     /// `x`: closes the book in pane `i`; a split becomes one pane.
     fn close_pane(&mut self, i: usize) {
         self.cancel_searches();
+        self.keep_place(i);
         self.panes[i] = Pane::default();
         if self.split {
             if i == 0 {
@@ -1442,6 +1453,41 @@ impl App {
         }
         self.serve_books();
         self.relayout();
+        self.load_recent();
+    }
+
+    /// Whether the start screen shows: one pane, without a book.
+    pub fn on_start(&self) -> bool {
+        !self.split && self.empty(0)
+    }
+
+    /// Lists the books read last for the start screen, those that are still
+    /// there. Asking for them can take long on a network share, so a job does.
+    fn load_recent(&mut self) {
+        if !self.on_start() {
+            return;
+        }
+        let (recent, events) = (self.positions.recent(), self.events.clone());
+        self.jobs.spawn(Priority::Visible, &Cancel::new(), move || {
+            let recent = recent.into_iter().filter(|(book, _)| book.path().is_file()).take(MAX_RECENT).collect();
+            let _ = events.send(Event::Recent(recent));
+        });
+    }
+
+    /// Takes a key of the start screen; false for one it does not use.
+    fn start_key(&mut self, key: &str) -> bool {
+        let Ok(action) = self.start.key(key) else { return false };
+        self.status.clear();
+        match action {
+            Some(start::Action::Open(book)) => self.open_in(0, book.path(), None),
+            Some(start::Action::Forget(book)) => {
+                self.positions.delete(&book);
+                self.save_positions();
+                self.load_recent();
+            }
+            None => {}
+        }
+        true
     }
 
     /// Shows the picker for a book to open in pane `i`.
@@ -1690,48 +1736,57 @@ impl App {
 
     // ---- leaving -----------------------------------------------------------------
 
+    /// Where the reader is in the book of pane `i`, with the book's key.
+    fn place(&self, i: usize) -> Option<(BookKey, Position)> {
+        let pane = &self.panes[i];
+        let reader = pane.reader.as_ref()?;
+        let read_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let mut place = Position { page: pane.page, read_at, pages: reader.book.len(), ..Position::default() };
+        if self.webtoon {
+            let StripPosition { page, offset } = reader.strip.position();
+            place = Position { page, offset, scroll: reader.strip.pending(), webtoon: true, theater: self.theater, ..place };
+        }
+        Some((reader.key.clone(), place))
+    }
+
+    /// Saves the place in the book that is about to leave pane `i`.
+    fn keep_place(&mut self, i: usize) {
+        let Some((key, place)) = self.place(i) else { return };
+        self.positions.set(&key, place);
+        self.save_positions();
+    }
+
+    fn save_positions(&mut self) {
+        if let Err(error) = self.positions.save() {
+            self.report(format!("save progress: {error}"));
+        }
+    }
+
     /// Saves or forgets the positions as `quit` asks, saves changed settings,
     /// closes the books and returns what went wrong with the saved positions
     /// or else with the settings.
     pub fn finish(&mut self) -> Option<String> {
         self.web.close();
         let settings = self.settings.save().err().map(|error| format!("save settings: {error}"));
-        let native = self.native_save.take().zip(self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone()));
-        let mut readers: Vec<(Reader, usize)> = self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page))).collect();
+        let native = self.native_save.take();
         // The active pane saves last, so its page wins when both show one book.
-        if self.active == 0 {
-            readers.reverse();
-        }
-        if readers.is_empty() {
+        let open: Vec<_> = [1 - self.active, self.active].into_iter().filter_map(|i| self.place(i)).collect();
+        if open.is_empty() {
             return settings;
         }
-        let read_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
-        for (reader, page) in &readers {
-            let key = &reader.key;
-            if self.quit != Some(Quit::Save) {
-                self.positions.delete(key);
-                continue;
-            }
-            let position = match &native {
-                Some((position, active)) if active == key => *position,
-                _ if self.webtoon => {
-                    let at = reader.strip.position();
-                    Position {
-                        page: at.page,
-                        offset: at.offset,
-                        scroll: reader.strip.pending(),
-                        webtoon: true,
-                        theater: self.theater,
-                        ..Position::default()
-                    }
+        let active = self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone());
+        for (key, place) in open {
+            match (self.quit, native) {
+                (Some(Quit::Save), Some(at)) if Some(&key) == active.as_ref() => {
+                    self.positions.set(&key, Position { read_at: place.read_at, pages: place.pages, ..at });
                 }
-                _ => Position { page: *page, ..Position::default() },
-            };
-            self.positions.set(key, Position { read_at, pages: reader.book.len(), ..position });
+                (Some(Quit::Save), _) => self.positions.set(&key, place),
+                _ => self.positions.delete(&key),
+            }
         }
         let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
         let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));
-        drop(readers);
+        self.panes = Default::default();
         self.jobs.shutdown();
         result.or(settings)
     }
@@ -2207,6 +2262,34 @@ pub(crate) mod tests {
         keys(&mut app, "Q");
         app.finish();
         assert_eq!(app.positions.get(&key), None);
+    }
+
+    #[test]
+    fn a_book_that_leaves_its_pane_keeps_its_place_and_joins_the_list() {
+        let (first, second) = (fixture("nested.cbz"), fixture("webtoon.cbz"));
+        let (mut app, received) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
+        for (path, turns) in [(&first, "jj"), (&second, "j")] {
+            app.open_in(0, path, None);
+            app.on_event(received.recv_timeout(Duration::from_secs(5)).expect("the book opens"));
+            keys(&mut app, turns);
+        }
+        assert_eq!(app.positions.get(&BookKey::new(&first)).map(|at| at.page), Some(2), "opening another book saved the place");
+        keys(&mut app, "x");
+        assert!(app.on_start());
+        let recent = received.iter().find_map(|event| if let Event::Recent(recent) = event { Some(recent) } else { None }).expect("the list loads");
+        assert_eq!(recent.len(), 2);
+        app.on_event(Event::Recent(recent));
+
+        // The list opens a book where the reader left it, and d takes one off.
+        let row = |app: &App, key: &BookKey| app.positions.recent().iter().position(|(book, _)| book == key);
+        let digit = row(&app, &BookKey::new(&first)).expect("a listed book") + 1;
+        keys(&mut app, &digit.to_string());
+        let opened = received.iter().find(|event| matches!(event, Event::Opened { .. })).expect("the book opens");
+        app.on_event(opened);
+        assert_eq!(app.panes[0].page, 2);
+        keys(&mut app, "x");
+        keys(&mut app, "d");
+        assert_eq!(app.positions.recent().len(), 1);
     }
 
     #[test]
