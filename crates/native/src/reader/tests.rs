@@ -121,8 +121,8 @@ fn keys_count_turn_and_close() {
     assert_eq!(rig.reader.state().page, 19);
     rig.keys(&["g"]);
     assert_eq!(rig.reader.state().page, 0);
-    assert_eq!(rig.keys(&["q"]), Some(Action::Clear));
-    assert_eq!(rig.keys(&["Q"]), Some(Action::Save));
+    assert_eq!(rig.keys(&["q"]), Some(Action::Save));
+    assert_eq!(rig.keys(&["Q"]), Some(Action::Clear));
     assert_eq!(rig.keys(&["f"]), Some(Action::Return));
 }
 
@@ -384,7 +384,7 @@ fn a_key_glides_for_the_glide_time_and_a_trackpad_moves_at_once() {
 #[test]
 fn the_state_returned_carries_the_mode_and_the_glide() {
     let mut rig = rig(book(pages(3, 50, 100), None), State::default(), (100, 80));
-    for (key, action) in [("f", Action::Return), ("Q", Action::Save), ("q", Action::Clear)] {
+    for (key, action) in [("f", Action::Return), ("Q", Action::Clear), ("q", Action::Save)] {
         assert_eq!(rig.keys(&["T", "+", key]), Some(action));
         let state = rig.reader.state();
         assert!(state.webtoon && state.theater, "{key}: {state:?}");

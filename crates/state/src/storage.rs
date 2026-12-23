@@ -84,6 +84,11 @@ impl BookKey {
         &self.0
     }
 
+    /// The key that `text` saved.
+    pub(crate) fn from_text(text: &str) -> Self {
+        BookKey(key_path(text))
+    }
+
     /// The key as the saved files hold it.
     pub(crate) fn text(&self) -> String {
         key_text(&self.0)
@@ -99,7 +104,7 @@ impl Serialize for BookKey {
 impl<'de> Deserialize<'de> for BookKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         // A saved key was made when it was saved, so loading takes it as it is.
-        String::deserialize(deserializer).map(|text| BookKey(key_path(&text)))
+        String::deserialize(deserializer).map(|text| BookKey::from_text(&text))
     }
 }
 

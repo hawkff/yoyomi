@@ -53,8 +53,8 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   e              open current book in browser (127.0.0.1:5xxxx)
   r              re-render
   ?              this help · any key to close
-  q / ctrl+c     clear saved positions and quit
-  Q              save reading positions and quit";
+  q / ctrl+c     save reading positions and quit
+  Q              forget the positions of the open books and quit";
 
 /// Begins and ends a synchronized update: the terminal shows the frame whole.
 const BEGIN_UPDATE: &[u8] = b"\x1b[?2026h";
@@ -625,7 +625,7 @@ pub(crate) mod tests {
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..40).map(|y| row(&buf, y).trim().to_owned()).collect();
         assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
-        assert!(rows[36].starts_with("Q              save reading positions"), "{rows:#?}");
+        assert!(rows[36].starts_with("Q              forget the positions"), "{rows:#?}");
         assert!(rows.contains(&"+ / -          zoom in / out (webtoon, theater: longer / shorter glide)".to_owned()), "{rows:#?}");
         assert!(rows.contains(&"[ / ]          theater: narrower / wider pages".to_owned()), "{rows:#?}");
         assert!(!rows.iter().any(|row| row.starts_with("page ")));
@@ -637,7 +637,7 @@ pub(crate) mod tests {
         keys(&mut app, " ");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..24).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert!(rows[..23].iter().any(|row| row.starts_with("Q              save reading positions")), "{rows:#?}");
+        assert!(rows[..23].iter().any(|row| row.starts_with("Q              forget the positions")), "{rows:#?}");
         assert_eq!(rows[23], "page 2 of 2 · any key to close");
     }
 

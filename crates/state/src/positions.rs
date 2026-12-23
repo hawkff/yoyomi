@@ -1,5 +1,6 @@
 //! The last position in each book.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,17 @@ pub struct Position {
     /// In webtoon mode, every page is scaled to the theater width.
     #[serde(default)]
     pub theater: bool,
+    /// Whether spreads and page turns run right to left, when the reader
+    /// chose; else the book says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_to_left: Option<bool>,
+    /// When the book was last read, in seconds since 1970; 0 in files from
+    /// before yoyomi kept it.
+    #[serde(default)]
+    pub read_at: u64,
+    /// How many pages the book had then.
+    #[serde(default)]
+    pub pages: usize,
 }
 
 /// The contents of `progress.json`.
@@ -63,6 +75,13 @@ impl Positions {
     /// The saved position of `book`.
     pub fn get(&self, book: &BookKey) -> Option<Position> {
         self.positions.get(&book.text()).copied()
+    }
+
+    /// The books with a saved position, the last one read first.
+    pub fn recent(&self) -> Vec<(BookKey, Position)> {
+        let mut recent: Vec<_> = self.positions.iter().map(|(key, position)| (BookKey::from_text(key), *position)).collect();
+        recent.sort_by_key(|(_, position)| Reverse(position.read_at));
+        recent
     }
 
     /// Changes the position of `book` in memory; `save` writes it.
@@ -120,9 +139,9 @@ mod tests {
         let path = dir.path().join("yoyomi/progress.json");
         let book = BookKey::new(&dir.path().join("comic.cbz"));
         let mut store = Positions::load_from(Some(path.clone()));
-        store.set(&book, Position { page: 4, offset: 2.0, scroll: 7.0, webtoon: true, theater: false });
+        store.set(&book, Position { page: 4, offset: 2.0, scroll: 7.0, webtoon: true, theater: false, ..Position::default() });
 
-        let want = Position { page: 4, offset: 1.0, scroll: 7.0, webtoon: true, theater: false };
+        let want = Position { page: 4, offset: 1.0, scroll: 7.0, webtoon: true, theater: false, ..Position::default() };
         assert_eq!(store.get(&book), Some(want));
         store.save().unwrap();
 
@@ -172,12 +191,22 @@ mod tests {
         let older = format!(r#"{{"positions":{{{key}:{{"page":2,"offset":0.5,"scroll":0.0,"webtoon":true}}}}}}"#);
         fs::write(&path, older).unwrap();
         let mut store = Positions::load_from(Some(path.clone()));
-        assert_eq!(store.get(&old), Some(Position { page: 2, offset: 0.5, scroll: 0.0, webtoon: true, theater: false }));
+        assert_eq!(store.get(&old), Some(Position { page: 2, offset: 0.5, scroll: 0.0, webtoon: true, theater: false, ..Position::default() }));
 
-        let theater = Position { page: 3, offset: 0.25, scroll: 1.0, webtoon: true, theater: true };
+        let theater = Position { page: 3, offset: 0.25, scroll: 1.0, webtoon: true, theater: true, ..Position::default() };
         store.set(&new, theater);
         store.save().unwrap();
         assert_eq!(Positions::load_from(Some(path)).get(&new), Some(theater));
+    }
+
+    #[test]
+    fn recent_books_come_last_read_first() {
+        let mut store = Positions::load_from(None);
+        for (name, read_at) in [("/old.cbz", 0), ("/b.cbz", 20), ("/a.cbz", 10)] {
+            store.set(&BookKey::new(Path::new(name)), Position { read_at, ..Position::default() });
+        }
+        let names: Vec<_> = store.recent().into_iter().map(|(book, _)| book.path().to_owned()).collect();
+        assert_eq!(names, ["/b.cbz", "/a.cbz", "/old.cbz"].map(PathBuf::from));
     }
 
     #[test]
@@ -233,8 +262,8 @@ mod tests {
     fn set_replaces_numbers_json_cannot_hold() {
         let mut store = Positions::load_from(None);
         let book = &BookKey::new(Path::new("a.cbz"));
-        store.set(book, Position { page: 0, offset: f64::NAN, scroll: f64::INFINITY, webtoon: true, theater: false });
-        assert_eq!(store.get(book), Some(Position { page: 0, offset: 0.0, scroll: 0.0, webtoon: true, theater: false }));
+        store.set(book, Position { page: 0, offset: f64::NAN, scroll: f64::INFINITY, webtoon: true, theater: false, ..Position::default() });
+        assert_eq!(store.get(book), Some(Position { page: 0, offset: 0.0, scroll: 0.0, webtoon: true, theater: false, ..Position::default() }));
         store.save().unwrap();
     }
 }

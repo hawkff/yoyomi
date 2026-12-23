@@ -185,8 +185,8 @@ impl Reader {
         let state = &mut self.state;
         let (webtoon, zoomed) = (state.webtoon, state.zoom > 1.001);
         match key {
-            "q" => return Some(Action::Clear),
-            "Q" => return Some(Action::Save),
+            "q" => return Some(Action::Save),
+            "Q" => return Some(Action::Clear),
             "f" => return Some(Action::Return),
             "s" if !webtoon => {
                 state.spread = !state.spread;

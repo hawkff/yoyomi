@@ -55,10 +55,10 @@ impl Default for State {
 /// How the window closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `q` or the close button: forget the saved positions and quit.
-    Clear,
-    /// `Q`: save the positions and quit.
+    /// `q` or the close button: save the positions and quit.
     Save,
+    /// `Q`: forget the saved positions and quit.
+    Clear,
     /// `f`: go back to the terminal.
     Return,
 }

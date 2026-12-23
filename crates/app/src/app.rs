@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crossbeam_channel::Sender;
@@ -69,10 +69,10 @@ pub enum Event {
 /// How the reader ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quit {
-    /// `q`: forget the saved position.
-    Clear,
-    /// `Q`: save the position.
+    /// `q`: save the position.
     Save,
+    /// `Q`: forget the saved position.
+    Clear,
 }
 
 /// The open book, its two views and its search, which stops when the book
@@ -818,8 +818,8 @@ impl App {
         }
         let active = self.active;
         match key {
-            "q" | "ctrl+c" => self.quit = Some(Quit::Clear),
-            "Q" => self.quit = Some(Quit::Save),
+            "q" | "ctrl+c" => self.quit = Some(Quit::Save),
+            "Q" => self.quit = Some(Quit::Clear),
             "?" => self.help = true,
             "esc" => self.count.clear(),
             "j" | "k" | "J" | "K" => {
@@ -1309,7 +1309,7 @@ impl App {
             yoyomi_native::Action::Save => {
                 let offset = if state.webtoon { state.offset } else { 0.0 };
                 let theater = state.webtoon && state.theater;
-                self.native_save = Some(Position { page: state.page, offset, scroll: 0.0, webtoon: state.webtoon, theater });
+                self.native_save = Some(Position { page: state.page, offset, scroll: 0.0, webtoon: state.webtoon, theater, ..Position::default() });
                 self.quit = Some(Quit::Save);
             }
             yoyomi_native::Action::Clear => self.quit = Some(Quit::Clear),
@@ -1705,21 +1705,29 @@ impl App {
         if readers.is_empty() {
             return settings;
         }
+        let read_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
         for (reader, page) in &readers {
             let key = &reader.key;
-            match self.quit {
-                Some(Quit::Save) if self.webtoon => {
-                    let at = reader.strip.position();
-                    let position =
-                        Position { page: at.page, offset: at.offset, scroll: reader.strip.pending(), webtoon: true, theater: self.theater };
-                    self.positions.set(key, position);
-                }
-                Some(Quit::Save) => self.positions.set(key, Position { page: *page, ..Position::default() }),
-                _ => self.positions.delete(key),
+            if self.quit != Some(Quit::Save) {
+                self.positions.delete(key);
+                continue;
             }
-        }
-        if let (Some(Quit::Save), Some((position, key))) = (self.quit, native) {
-            self.positions.set(&key, position);
+            let position = match &native {
+                Some((position, active)) if active == key => *position,
+                _ if self.webtoon => {
+                    let at = reader.strip.position();
+                    Position {
+                        page: at.page,
+                        offset: at.offset,
+                        scroll: reader.strip.pending(),
+                        webtoon: true,
+                        theater: self.theater,
+                        ..Position::default()
+                    }
+                }
+                _ => Position { page: *page, ..Position::default() },
+            };
+            self.positions.set(key, Position { read_at, pages: reader.book.len(), ..position });
         }
         let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
         let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));
@@ -2045,7 +2053,7 @@ pub(crate) mod tests {
         let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Save, error: Some("page 5: broken".into()) };
         assert_eq!(app.native_done(yoyomi_native::State::default(), Ok(outcome)).as_deref(), Some("native reader: page 5: broken"));
         assert_eq!(app.quit, Some(Quit::Save));
-        assert_eq!(app.native_save, Some(Position { page: 4, offset: 0.25, scroll: 0.0, webtoon: true, theater: false }));
+        assert_eq!(app.native_save, Some(Position { page: 4, offset: 0.25, scroll: 0.0, webtoon: true, theater: false, ..Position::default() }));
     }
 
     #[test]
@@ -2172,11 +2180,33 @@ pub(crate) mod tests {
     #[test]
     fn quit_keys_choose_the_save_policy() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        for (key, quit) in [(KeyCode::Char('q').into(), Quit::Clear), (KeyCode::Char('Q').into(), Quit::Save), (ctrl_c, Quit::Clear)] {
+        for (key, quit) in [(KeyCode::Char('q').into(), Quit::Save), (KeyCode::Char('Q').into(), Quit::Clear), (ctrl_c, Quit::Save)] {
             let mut app = reader(5);
             app.on_event(Event::Input(Input::Key(key)));
             assert_eq!(app.quit, Some(quit), "{key:?}");
         }
+    }
+
+    /// The position saved for `key`, without when and of how many pages.
+    fn saved(app: &App, key: &BookKey) -> Option<Position> {
+        app.positions.get(key).map(|position| Position { read_at: 0, pages: 0, ..position })
+    }
+
+    #[test]
+    fn quitting_dates_the_position_and_big_q_forgets_it() {
+        let key = BookKey::new(Path::new("/books/fake.cbz"));
+        let mut app = reader(5);
+        keys(&mut app, "jq");
+        app.finish();
+        let position = app.positions.get(&key).expect("q saves the position");
+        assert!(position.page == 1 && position.pages == 5 && position.read_at > 1_700_000_000, "{position:?}");
+        assert_eq!(app.positions.recent(), [(key.clone(), position)]);
+
+        let mut app = reader(5);
+        app.positions.set(&key, position);
+        keys(&mut app, "Q");
+        app.finish();
+        assert_eq!(app.positions.get(&key), None);
     }
 
     #[test]
@@ -2189,7 +2219,7 @@ pub(crate) mod tests {
                 app.panes[i].page = 3 + i;
             }
             app.active = active;
-            keys(&mut app, "Q");
+            keys(&mut app, "q");
             app.finish();
             assert_eq!(app.positions.get(&BookKey::new(Path::new("/books/a.cbz"))).map(|at| at.page), Some(3 + active));
         }
@@ -2914,13 +2944,11 @@ pub(crate) mod tests {
         app.quit = Some(Quit::Save);
         app.finish();
         let path = fixture("webtoon.cbz");
-        assert_eq!(
-            app.positions.get(&BookKey::new(&path)),
-            Some(Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: false })
-        );
+        let want = Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: false, ..Position::default() };
+        assert_eq!(saved(&app, &BookKey::new(&path)), Some(want));
 
         let (mut app, _views) = webtoon_reader(false);
-        app.positions.set(&BookKey::new(&path), Position { page: 2, offset: 0.5, scroll: 7.0, webtoon: true, theater: false });
+        app.positions.set(&BookKey::new(&path), Position { page: 2, offset: 0.5, scroll: 7.0, webtoon: true, theater: false, ..Position::default() });
         let Ok(Opened::Book(book)) = yoyomi_formats::open(&path) else { panic!("the fixture opens as a comic") };
         deliver(&mut app, 0, path.to_str().expect("a UTF-8 path"), Ok(book));
         let (at, pending) = strip_place(&app);
@@ -3028,11 +3056,12 @@ pub(crate) mod tests {
         app.finish();
         let path = fixture("webtoon.cbz");
         let key = BookKey::new(&path);
-        assert_eq!(app.positions.get(&key), Some(Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: true }));
+        let want = Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: true, ..Position::default() };
+        assert_eq!(saved(&app, &key), Some(want));
 
         for (webtoon, theater, restored) in [(true, true, true), (false, true, false), (true, false, false)] {
             let (mut app, _views) = kitty_reader("webtoon.cbz", false);
-            app.positions.set(&key, Position { page: 2, offset: 0.5, scroll: 0.0, webtoon, theater });
+            app.positions.set(&key, Position { page: 2, offset: 0.5, scroll: 0.0, webtoon, theater, ..Position::default() });
             let Ok(Opened::Book(book)) = yoyomi_formats::open(&path) else { panic!("the fixture opens as a comic") };
             deliver(&mut app, 0, path.to_str().expect("a UTF-8 path"), Ok(book));
             assert_eq!((app.webtoon, app.theater, app.strip_request(0).fill.is_some()), (webtoon, restored, restored), "{webtoon} {theater}");
@@ -3532,7 +3561,7 @@ pub(crate) mod tests {
         assert!(app.title(0).starts_with("🔖 Fake  1/3"), "{}", app.title(0));
         app.quit = Some(Quit::Save);
         app.finish();
-        assert_eq!(app.positions.get(&key), Some(Position::default()));
+        assert_eq!(saved(&app, &key), Some(Position::default()));
     }
 
     #[test]
