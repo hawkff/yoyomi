@@ -45,6 +45,7 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   0              reset zoom
   arrows         pan while zoomed · scroll plain-text pages
   /              search: book text, OCR (tesseract) for images · n / p next / prev hit
+  esc            end the search and its marks (hits on book and PDF pages show yellow)
   mouse wheel    next / prev page (webtoon: scroll)
   mouse          drag selects and copies text on book and PDF pages · click follows a link,
                  hovering shows where it goes, right click copies it without tracking parameters
@@ -287,16 +288,17 @@ pub fn draw(app: &App, frame: &mut Frame) -> Vec<Paint> {
         let errors = app.body_errors(i);
         let spread_errors = app.spread_errors(i);
         let image = app.scene_box(i);
+        let term = app.search_term(i);
         match app.shown(i) {
             Some(shown) if !spread_errors.is_empty() => {
-                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell)));
+                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell, term)));
                 for (half, text) in spread_errors {
                     center(buf, half, middle, &text, error);
                 }
             }
             _ if !errors.is_empty() => center(buf, columns, middle, &errors.join("; "), error),
             Some(shown) if shown.scene.layers.iter().any(|layer| image.shows(layer, area.bottom())) => {
-                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell)));
+                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell, term)));
             }
             _ if app.empty(i) => center(buf, columns, middle, "no book", dim),
             // A spread shows its loading text in its left half.
@@ -352,7 +354,8 @@ fn help(buf: &mut Buffer, page: usize) {
 /// cell, it is written again over the old pixels. A sixel image that
 /// `ImageBox::shows` refuses draws nothing. A kitty slice leaves the cells it
 /// covers, `cell` pixels each, blank for the placement `write_frame` sends.
-fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: bool, cell: CellSize) -> Option<Paint> {
+/// Plain text shows the matches of the search `term` reversed.
+fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: bool, cell: CellSize, term: &str) -> Option<Paint> {
     let color = |Rgb(r, g, b): Rgb| Color::Rgb(r, g, b);
     match layer {
         Layer::KittyRows { id, cols, src_row, rows, at } => {
@@ -394,8 +397,17 @@ fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: boo
             if x >= buf.area.right() {
                 return None;
             }
-            for (row, line) in (image.y + at.row..bottom).zip(lines.iter()) {
-                buf.set_stringn(image.x + at.col, row, line, usize::from(image.cols.saturating_sub(at.col)), Style::new());
+            let marks = yoyomi_search::find_in_lines(lines.iter().map(|line| (line.as_str(), true)), term);
+            for (n, (row, line)) in (image.y + at.row..bottom).zip(lines.iter()).enumerate() {
+                let (mut x, mut from, end) = (x, 0, x.saturating_add(image.cols.saturating_sub(at.col)));
+                let byte = |rune: usize| line.char_indices().nth(rune).map_or(line.len(), |(i, _)| i);
+                let marked =
+                    marks.iter().filter(|(marked, _)| *marked == n).flat_map(|(_, runes)| [(byte(runes.start), false), (byte(runes.end), true)]);
+                for (to, reversed) in marked.chain([(line.len(), false)]) {
+                    let (to, style) = (to.max(from), if reversed { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() });
+                    (x, _) = buf.set_stringn(x, row, &line[from..to], usize::from(end.saturating_sub(x)), style);
+                    from = to;
+                }
             }
         }
         _ => {}
@@ -624,7 +636,7 @@ pub(crate) mod tests {
         keys(&mut app, "?");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..40).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
+        assert_eq!(rows[2], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
         assert!(rows[36].starts_with("Q              forget the positions"), "{rows:#?}");
         assert!(rows.contains(&"+ / -          zoom in / out (webtoon, theater: longer / shorter glide)".to_owned()), "{rows:#?}");
         assert!(rows.contains(&"[ / ]          theater: narrower / wider pages".to_owned()), "{rows:#?}");

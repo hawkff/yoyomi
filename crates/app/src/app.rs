@@ -370,9 +370,12 @@ impl App {
             // The menu lists the chapters of the book this one replaces.
             self.close_overlay();
         }
-        self.cancel_searches();
         let name = mem::take(&mut self.panes[i].name);
         self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, ..Pane::default() };
+        // The book this one replaced drops its search with it.
+        if let Some(marked) = self.cancel_searches() {
+            self.show_pane(marked);
+        }
         self.pin_shown();
         self.serve_books();
         // A split keeps its layout; a single pane takes the saved one.
@@ -626,26 +629,48 @@ impl App {
             }
             return;
         }
+        self.load_marked_layers(i);
         let request = self.page_request(i);
         let Some(reader) = &mut self.panes[i].reader else { return };
         let update = reader.pager.show(request);
         self.apply_to(i, update);
     }
 
-    fn page_request(&self, i: usize) -> PageRequest {
+    /// The pages pane `i` shows: its page, and the next one in a spread.
+    fn shown_pages(&self, i: usize) -> std::ops::Range<usize> {
+        let page = self.panes[i].page;
+        page..page + 1 + usize::from(self.spread && !self.split)
+    }
+
+    /// While pane `i`'s book has a search, starts loading the text layers of
+    /// the pages in view; their marks show once the layers arrive.
+    fn load_marked_layers(&mut self, i: usize) {
+        let Some(reader) = self.panes[i].reader.as_ref().filter(|reader| !reader.search.term().is_empty()) else { return };
+        let pages: Vec<usize> = self.shown_pages(i).filter(|&page| page < reader.book.len() && self.has_layer(&reader.book, page)).collect();
+        if let Some(reader) = &mut self.panes[i].reader {
+            pages.into_iter().for_each(|page| reader.select.load(page));
+        }
+    }
+
+    pub(crate) fn page_request(&self, i: usize) -> PageRequest {
         let pane = &self.panes[i];
         let spread = self.spread && !self.split;
         // The selection lies on one page, which may be either page of a spread.
-        let shown = pane.page..pane.page + 1 + usize::from(spread);
         let (selected_page, highlights) = pane
             .reader
             .as_ref()
-            .and_then(|reader| shown.map(|page| (page, reader.select.highlights(page))).find(|(_, highlights)| !highlights.is_empty()))
+            .and_then(|reader| self.shown_pages(i).map(|page| (page, reader.select.highlights(page))).find(|(_, highlights)| !highlights.is_empty()))
             .unwrap_or((pane.page, Arc::from([])));
         let transform = Transform { highlights, ..pane.transform() };
+        // Marks of the pages in view and of the ones the pager renders ahead,
+        // at most a spread away, whose layers are loaded.
+        let marks = pane.reader.as_ref().filter(|reader| !reader.search.term().is_empty()).map_or_else(Vec::new, |reader| {
+            let near = pane.page.saturating_sub(2)..pane.page + 4;
+            near.filter_map(|page| Some((page, reader.select.marks(page, reader.search.term())?))).collect()
+        });
         let body = self.body_box(i);
         let grid = Grid::new(body.cols, body.rows);
-        PageRequest { page: pane.page, spread, grid, margin: self.margin(), transform, selected_page, text_top: pane.text_top }
+        PageRequest { page: pane.page, spread, grid, margin: self.margin(), transform, selected_page, marks, text_top: pane.text_top }
     }
 
     fn strip_request(&self, i: usize) -> StripRequest {
@@ -821,6 +846,10 @@ impl App {
             "q" | "ctrl+c" => self.quit = Some(Quit::Save),
             "Q" => self.quit = Some(Quit::Clear),
             "?" => self.help = true,
+            "esc" if self.count.is_empty() && self.search().is_some() => {
+                self.cancel_searches();
+                self.show_marks();
+            }
             "esc" => self.count.clear(),
             "j" | "k" | "J" | "K" => {
                 // A count past `isize::MAX` turns as far as the largest one.
@@ -1165,9 +1194,22 @@ impl App {
     fn text_layer(&mut self, book: &Arc<PageCache>, page: usize, layer: yoyomi_core::Result<Option<Arc<TextLayer>>>) {
         let Some(i) = self.pane_of(book) else { return };
         let view = self.select_view(i);
+        let shown = self.shown_pages(i);
         let Some(reader) = &mut self.panes[i].reader else { return };
-        let outcome = reader.select.on_layer(page, layer, &view);
+        let mut outcome = reader.select.on_layer(page, layer, &view);
+        outcome.redraw |= !self.webtoon && shown.contains(&page) && reader.select.marks(page, reader.search.term()).is_some();
         self.select_outcome(i, outcome);
+    }
+
+    /// Whether `page` of `book` shows as an image over a text layer, which
+    /// the mouse and the search marks use: rendered pages, and text pages
+    /// but under half blocks, which show them as text.
+    fn has_layer(&self, book: &PageCache, page: usize) -> bool {
+        match book.kind(page) {
+            PageKind::Rendered => true,
+            PageKind::Text => self.renderer.kind() != RendererKind::HalfBlock,
+            _ => false,
+        }
     }
 
     /// The pages of pane `i` under the mouse. Webtoon mode and turned pages
@@ -1180,12 +1222,7 @@ impl App {
             && !self.webtoon
             && pane.quarter_turns == 0
         {
-            let text_images = self.renderer.kind() != RendererKind::HalfBlock;
-            slots = select::slots(shown, self.scene_box(i), self.rows, |page| match reader.book.kind(page) {
-                PageKind::Rendered => true,
-                PageKind::Text => text_images,
-                _ => false,
-            });
+            slots = select::slots(shown, self.scene_box(i), self.rows, |page| self.has_layer(&reader.book, page));
         }
         let (zoom, center) = pane.shown_crop;
         select::View { slots, zoom, center }
@@ -1369,6 +1406,7 @@ impl App {
                     reader.search.start(&term);
                     self.status = format!("OCR search {term:?}…");
                 }
+                self.show_marks();
             }
         }
         self.search_line = None;
@@ -1388,6 +1426,11 @@ impl App {
     /// but starting one cancels the others, so at most one has a term.
     fn search(&self) -> Option<(usize, &Search)> {
         self.panes.iter().enumerate().find_map(|(i, pane)| Some((i, &pane.reader.as_ref()?.search)).filter(|(_, search)| !search.term().is_empty()))
+    }
+
+    /// The term of pane `i`'s search in its searchable form, empty without one.
+    pub(crate) fn search_term(&self, i: usize) -> &str {
+        self.panes[i].reader.as_ref().map_or("", |reader| reader.search.term())
     }
 
     /// A step of the search of the pane reading `book`: a search that ends
@@ -1419,11 +1462,22 @@ impl App {
         }
     }
 
-    /// Stops the reader's search, as opening or closing a book and a change
-    /// of the pane layout do.
-    fn cancel_searches(&mut self) {
+    /// Stops the reader's search, as opening or closing a book, a change of
+    /// the pane layout and `esc` do. Returns the pane it marked, which shows
+    /// its marks until it renders again.
+    fn cancel_searches(&mut self) -> Option<usize> {
+        let marked = self.search().map(|(i, _)| i);
         for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
             reader.search.cancel();
+        }
+        marked
+    }
+
+    /// Renders the pages again with the marks of the reader's search, or
+    /// without once it ended. The webtoon strip shows none.
+    fn show_marks(&mut self) {
+        if !self.webtoon {
+            self.show_all();
         }
     }
 

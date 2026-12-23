@@ -296,6 +296,8 @@ fn pdf_text_layers_select_and_link() {
         assert!(rects[0].x0 > 0.0 && rects[0].y1 > rects[0].y0 && rects[2].y1 <= 1.0, "{name}: {rects:?}");
         let (x, y) = middle(&layer, 0, 1);
         assert_eq!(select(&layer, (x - 0.05, y), (1.0, 1.0)).0, "reader\nvisit example\nnext page", "{name}");
+        let found = marks(&layer, "reader visit");
+        assert_eq!((found.len(), found[0].x1, found[1].x0), (2, rects[0].x1, rects[1].x0), "{name}: a phrase over a line break");
         let second = book.text_layer(1, &Cancel::new()).unwrap().unwrap();
         assert_eq!(select(&second, (0.0, 0.0), (1.0, 1.0)).0, "Second");
     }
@@ -469,6 +471,44 @@ fn the_pointer_finds_the_word_drawn_under_it_on_pages_and_spreads() {
     assert_eq!((left.0, right.0, y), ((39 - cols) / 2, 40 + (40 - cols) / 2, 1 + (22 - rows) / 2));
     point_at_visit(&mut app, left);
     point_at_visit(&mut app, right);
+}
+
+#[test]
+fn search_marks_show_on_both_pages_of_a_spread_and_leave_selection_working() {
+    let (events, received) = unbounded();
+    let (view_events, views) = unbounded();
+    let resident = Arc::new(yoyomi_view::Resident::new(yoyomi_core::ImageIds::with_base(0x100), false));
+    let renderer = Arc::new(Kitty::new(yoyomi_core::CellSize::FALLBACK, false));
+    let positions = yoyomi_state::Positions::load_from(None);
+    let mut app = App::new(renderer, yoyomi_render::Terminal::default(), resident, positions, events, view_events, (80, 24));
+    open_in(&mut app, 0, "/books/two.pdf", Ok(Arc::new(TwoTextPages)));
+    keys(&mut app, "s");
+    run_views(&mut app, &views, |app| app.shown(0).is_some_and(|shown| shown.scene.layers.len() == 2));
+    assert!(app.page_request(0).marks.is_empty(), "no search, no marks");
+    keys(&mut app, "/READER   visit");
+    app.on_event(AppEvent::Input(Input::Key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter))));
+    // The search ends on its first hit after page 1, and g turns back.
+    while !app.status_left().contains("hit ") {
+        app.on_event(received.recv_timeout(Duration::from_secs(5)).expect("a search step"));
+    }
+    keys(&mut app, "g");
+    // The layers load on job threads; the marks come with them.
+    while app.page_request(0).marks.len() < 2 {
+        app.on_event(received.recv_timeout(Duration::from_secs(5)).expect("a layer loads"));
+    }
+    run_views(&mut app, &views, |app| app.shown(0).is_some_and(|shown| shown.page == 0 && shown.scene.layers.len() == 2));
+    let request = app.page_request(0);
+    assert_eq!(request.marks.iter().map(|(page, marks)| (*page, marks.len())).collect::<Vec<_>>(), [(0, 2), (1, 2)], "a rectangle a line");
+    // The mouse still selects and copies over the marks.
+    let [(x, cols, y, rows), _] = drawn_pages(&app)[..] else { panic!("two pages: {:?}", drawn_pages(&app)) };
+    input(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+    input(&mut app, MouseEventKind::Drag(MouseButton::Left), (x + cols - 1, y + rows - 1));
+    let request = app.page_request(0);
+    assert!(!request.transform.highlights.is_empty() && request.marks.len() == 2, "the selection shows beside the marks");
+    input(&mut app, MouseEventKind::Up(MouseButton::Left), (x + cols - 1, y + rows - 1));
+    assert_eq!(app.take_clipboard(), Some(osc52("Hello reader\nvisit example\nnext page")));
+    app.on_event(AppEvent::Input(Input::Key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc))));
+    assert!(app.page_request(0).marks.is_empty() && app.search_term(0).is_empty(), "esc ends the search and its marks");
 }
 
 #[test]

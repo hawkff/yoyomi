@@ -1,5 +1,5 @@
-//! Hit testing on a text layer: the link under a point and the text between
-//! two points, in page fractions.
+//! Hit testing on a text layer: the link under a point, the text between
+//! two points and the words a search found, in page fractions.
 
 use yoyomi_core::{Link, PageRect, TextLayer, TextLine};
 
@@ -84,6 +84,24 @@ pub(crate) fn select(layer: &TextLayer, from: (f64, f64), to: (f64, f64)) -> (St
     (text.trim_matches(' ').to_owned(), rects)
 }
 
+/// The rectangles of the matches of `term`, in the form `Search::term`
+/// gives, one per line a match covers; a match inside a word covers the
+/// boxes of its runes alone.
+pub(crate) fn marks(layer: &TextLayer, term: &str) -> Vec<PageRect> {
+    let lines = layer.lines.iter().map(|line| (line.text.as_str(), line.end));
+    let mut rects: Vec<PageRect> = yoyomi_search::find_in_lines(lines, term)
+        .into_iter()
+        .filter_map(|(n, runes)| {
+            let line = &layer.lines[n];
+            let (x0, x1) = span(line, runes.start, runes.end)?;
+            Some(PageRect { x0, y0: line.top, x1, y1: line.bottom })
+        })
+        .collect();
+    // Two matches in one PDF word cover the same box, which would tint twice.
+    rects.dedup();
+    rects
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use yoyomi_core::{LinkSpan, TextBox};
@@ -152,6 +170,28 @@ pub(crate) mod tests {
         assert_eq!(select(&layer, (x, y), (x, y)).0, "", "a click selects nothing");
         let paragraph = TextLayer { lines: vec![line(&["one", "two"], 0.1, false, Vec::new()), line(&["three"], 0.3, true, Vec::new())] };
         assert_eq!(select(&paragraph, (0.0, 0.0), (1.0, 1.0)).0, "one two three", "lines of a paragraph join with spaces");
+    }
+
+    #[test]
+    fn marks_cover_the_boxes_of_each_match() {
+        let layer = page();
+        let box_of = |line: usize, word: usize| {
+            let (line, b) = (&layer.lines[line], layer.lines[line].boxes[word]);
+            PageRect { x0: b.x0, y0: line.top, x1: b.x1, y1: line.bottom }
+        };
+        // A phrase over a line break marks a rectangle on each line.
+        assert_eq!(marks(&layer, "reader visit"), [box_of(0, 1), box_of(1, 0)]);
+        // Inside a word, word boxes mark the whole word; once each.
+        assert_eq!(marks(&layer, "a"), [box_of(0, 1), box_of(1, 1), box_of(2, 1)]);
+        assert_eq!(marks(&layer, "e"), [box_of(0, 0), box_of(0, 1), box_of(1, 1), box_of(2, 0), box_of(2, 1)]);
+        assert!(marks(&layer, "absent").is_empty() && marks(&layer, "").is_empty());
+        // Boxes of single runes mark only the runes of the match.
+        let mut glyphs = line(&["x", "y", "z"], 0.1, true, Vec::new());
+        glyphs.text = "xyz".into();
+        glyphs.boxes.iter_mut().enumerate().for_each(|(i, b)| b.index = i);
+        let xyz = TextLayer { lines: vec![glyphs] };
+        let boxes = &xyz.lines[0].boxes;
+        assert_eq!(marks(&xyz, "yz").iter().map(|rect| (rect.x0, rect.x1)).collect::<Vec<_>>(), [(boxes[1].x0, boxes[2].x1)]);
     }
 
     #[test]

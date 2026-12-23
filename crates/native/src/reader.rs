@@ -369,6 +369,7 @@ impl Reader {
                 margin: Grid::default(),
                 transform,
                 selected_page: state.page,
+                marks: Vec::new(),
                 text_top: 0,
             };
             let update = self.pager.show(request);

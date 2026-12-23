@@ -3,7 +3,8 @@
 //! hovering names where a link goes and a right click copies it.
 //!
 //! Text layers load on job threads the first time the mouse moves over or
-//! presses a page, so the input loop never waits for pdftotext. An action on
+//! presses a page, or a search marks its words, so the input loop never
+//! waits for pdftotext. An action on
 //! a page whose layer is still loading runs once it arrives, unless newer
 //! input came first.
 
@@ -22,7 +23,7 @@ use yoyomi_core::{Book, Cancel, Grid, Jobs, Layer, Link, PageCache, PageKind, Pa
 use yoyomi_view::Shown;
 
 use self::clipboard::{COPIES, Session, open_url, osc52};
-use self::text::{link_at, select};
+use self::text::{link_at, marks, select};
 use self::url::clean_url;
 use crate::app::{Event, ImageBox};
 
@@ -222,6 +223,13 @@ impl Select {
         }
     }
 
+    /// The rectangles of the matches of `term` on `page`, once its layer is
+    /// loaded and holds any.
+    pub(crate) fn marks(&self, page: usize, term: &str) -> Option<Arc<[PageRect]>> {
+        let Some(Some(layer)) = self.layers.get(&page) else { return None };
+        Some(marks(layer, term)).filter(|rects| !rects.is_empty()).map(Arc::from)
+    }
+
     pub(crate) fn mouse(&mut self, mouse: MouseEvent, view: &View) -> Outcome {
         let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
@@ -369,7 +377,7 @@ impl Select {
     }
 
     /// Starts loading the layer of `page` unless it is loaded or loading.
-    fn load(&mut self, page: usize) {
+    pub(crate) fn load(&mut self, page: usize) {
         if self.layers.contains_key(&page) || self.loading.contains_key(&page) {
             return;
         }

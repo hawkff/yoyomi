@@ -32,11 +32,13 @@ pub struct Transform {
     pub invert: bool,
     /// Text selection highlights, as fractions of the unturned page.
     pub highlights: Arc<[PageRect]>,
+    /// The words a search found, as fractions of the unturned page.
+    pub marks: Arc<[PageRect]>,
 }
 
 impl Default for Transform {
     fn default() -> Self {
-        Transform { quarter_turns: 0, zoom: 1.0, center: (0.5, 0.5), invert: false, highlights: Vec::new().into() }
+        Transform { quarter_turns: 0, zoom: 1.0, center: (0.5, 0.5), invert: false, highlights: Vec::new().into(), marks: Vec::new().into() }
     }
 }
 
@@ -53,9 +55,8 @@ impl Transform {
 
 impl PartialEq for Transform {
     fn eq(&self, other: &Self) -> bool {
-        self.bits() == other.bits()
-            && self.highlights.len() == other.highlights.len()
-            && self.highlights.iter().zip(other.highlights.iter()).all(|(a, b)| a.bits() == b.bits())
+        let same = |a: &[PageRect], b: &[PageRect]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.bits() == b.bits());
+        self.bits() == other.bits() && same(&self.highlights, &other.highlights) && same(&self.marks, &other.marks)
     }
 }
 
@@ -64,7 +65,7 @@ impl Eq for Transform {}
 impl Hash for Transform {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.bits().hash(state);
-        for rect in self.highlights.iter() {
+        for rect in self.highlights.iter().chain(self.marks.iter()) {
             rect.bits().hash(state);
         }
     }
@@ -83,6 +84,8 @@ mod tests {
         let keys: HashSet<_> = [a.clone(), b, Transform::default()].into_iter().collect();
         assert_eq!(keys.len(), 2);
         assert_ne!(a, Transform { quarter_turns: 1, ..a.clone() });
+        let marked = Transform { highlights: Arc::from([]), marks: a.highlights.clone(), ..a.clone() };
+        assert_ne!(a, marked, "search marks are not a selection");
     }
 
     #[test]
