@@ -305,7 +305,8 @@ fn book(state: &Mutex<State>, path: &str, query: &str) -> Response {
         [_, _] => {
             let page = query_value(query, "p").and_then(|p| p.parse().ok()).filter(|&p| p < book.len()).unwrap_or(0);
             let invertible: Vec<bool> = (0..book.len()).map(|page| book.can_invert(page)).collect();
-            Response::html(reader_page(book.title(), page, query_value(query, "invert") == Some("1"), &invertible))
+            let flag = |name: &str| query_value(query, name) == Some("1");
+            Response::html(reader_page(book.title(), page, flag("invert"), flag("rtl"), &invertible))
         }
         _ => Response::not_found(),
     }
@@ -369,20 +370,21 @@ img.inverted{filter:invert(1)}
 </header>
 <main><img id="pg" alt="page"></main>
 <script>
-const pages={{PAGES}}, invertible=[{{INVERTIBLE}}];let p={{PAGE}}, inverted={{INVERTED}};
+const pages={{PAGES}}, invertible=[{{INVERTIBLE}}], rtl={{RTL}}, step=rtl?-1:1;let p={{PAGE}}, inverted={{INVERTED}};
 const img=document.getElementById('pg'),pos=document.getElementById('pos');
 function show(){p=Math.max(0,Math.min(pages-1,p));const src='page/'+p;
 if(img.getAttribute('src')!==src){img.style.visibility='hidden';img.src=src;}
 img.classList.toggle('inverted',inverted&&invertible[p]);img.classList.toggle('paper',!invertible[p]);
-pos.textContent=(p+1)+'/'+pages;history.replaceState(null,'','?p='+p+(inverted?'&invert=1':''));
+pos.textContent=(p+1)+'/'+pages;history.replaceState(null,'','?p='+p+(inverted?'&invert=1':'')+(rtl?'&rtl=1':''));
 if(p+1<pages){(new Image()).src='page/'+(p+1);}}
 addEventListener('keydown',e=>{
-if(e.key==='l'||e.key==='ArrowRight'||e.key===' ')p++;
-else if(e.key==='h'||e.key==='ArrowLeft')p--;
+if(e.key===' ')p++;
+else if(e.key==='l'||e.key==='ArrowRight')p+=step;
+else if(e.key==='h'||e.key==='ArrowLeft')p-=step;
 else if(e.key==='g')p=0;else if(e.key==='G')p=pages-1;
 else if(e.key==='i')inverted=!inverted;else return;
 e.preventDefault();show();});
-img.addEventListener('click',e=>{p+=(e.clientX>innerWidth/2)?1:-1;show();});
+img.addEventListener('click',e=>{p+=(e.clientX>innerWidth/2)?step:-step;show();});
 img.addEventListener('load',()=>{if(img.complete)img.style.visibility='visible';});
 img.addEventListener('error',()=>{if(img.complete)img.style.visibility='visible';});
 show();
@@ -390,8 +392,9 @@ show();
 
 /// The reader page of a book: one page at a time, with the keys in its
 /// header, starting at `page`. `invertible` says which pages inversion
-/// applies to.
-fn reader_page(title: &str, page: usize, inverted: bool, invertible: &[bool]) -> String {
+/// applies to. A `right_to_left` book turns forward with the left arrow
+/// and a click on the left half.
+fn reader_page(title: &str, page: usize, inverted: bool, right_to_left: bool, invertible: &[bool]) -> String {
     let invertible: Vec<&str> = invertible.iter().map(|&on| if on { "true" } else { "false" }).collect();
     // The title goes in last, so its text cannot hold a placeholder.
     READER
@@ -399,6 +402,7 @@ fn reader_page(title: &str, page: usize, inverted: bool, invertible: &[bool]) ->
         .replace("{{INVERTIBLE}}", &invertible.join(","))
         .replace("{{PAGE}}", &page.to_string())
         .replace("{{INVERTED}}", if inverted { "true" } else { "false" })
+        .replace("{{RTL}}", if right_to_left { "true" } else { "false" })
         .replace("{{TITLE}}", &escape(title))
 }
 
@@ -730,24 +734,16 @@ mod tests {
 
     #[test]
     fn reader_page_lays_only_pages_that_keep_their_colors_on_white() {
-        let page = reader_page("Book", 0, false, &[false]);
+        let page = reader_page("Book", 0, false, false, &[false]);
         let style = page.split_once("<style>").unwrap().1.split_once("</style>").unwrap().0;
         assert!(style.contains("img.paper{background:#fff}") && style.contains("img.inverted{filter:invert(1)}"), "{style}");
         assert_eq!(style.matches("background:#fff").count(), 1, "{style}");
         assert!(page.contains("img.classList.toggle('paper',!invertible[p]);"), "the script lost the paper toggle");
     }
 
-    #[test]
-    fn reader_template_carries_per_page_inversion() {
-        let page = reader_page("Mixed EPUB", 0, true, &[true, false, true]);
-        assert!(page.split_whitespace().collect::<String>().contains("invertible=[true,false,true]"), "reader lost per-page inversion eligibility");
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        if !std::env::split_paths(&path).any(|dir| dir.join("node").is_file()) {
-            eprintln!("skipped: the browser interaction check needs Node.js");
-            return;
-        }
-        let script = page.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
-        let check = r#"
+    /// A stand-in for the browser around a reader page's script: the page
+    /// image, the events, the preloads and the URL the page keeps.
+    const BROWSER: &str = r#"
 const assert=require('node:assert/strict'), vm=require('node:vm'), fs=require('node:fs');
 const events={}, preloads=[];let src='', filtered=false, paper=false, requests=0, url='';
 const img={complete:false,style:{},classList:{toggle(name,on){if(name==='inverted')filtered=on;else if(name==='paper')paper=on;else throw new Error(name);}},
@@ -758,6 +754,33 @@ document:{getElementById(id){return id==='pg'?img:{};}},Image:function(){preload
 history:{replaceState(state,title,value){url=value;}},addEventListener(name,fn){events[name]=fn;}});
 const key=k=>events.keydown({key:k,preventDefault(){}});
 const load=()=>{img.complete=true;events.load();};
+"#;
+
+    /// Runs the script of the reader `page` in `BROWSER` with `checks` under
+    /// Node.js, or skips without it.
+    fn check_in_node(page: &str, checks: &str) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !std::env::split_paths(&path).any(|dir| dir.join("node").is_file()) {
+            eprintln!("skipped: the browser interaction check needs Node.js");
+            return;
+        }
+        let script = page.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
+        let check = format!("{BROWSER}{checks}");
+        let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        node.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let status = wait(&mut node, Duration::from_secs(30));
+        let mut errors = String::new();
+        node.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
+        assert!(status.is_some_and(|status| status.success()), "browser check: {errors}");
+    }
+
+    #[test]
+    fn reader_template_carries_per_page_inversion() {
+        let page = reader_page("Mixed EPUB", 0, true, false, &[true, false, true]);
+        assert!(page.split_whitespace().collect::<String>().contains("invertible=[true,false,true]"), "reader lost per-page inversion eligibility");
+        check_in_node(
+            &page,
+            r#"
 assert.equal(filtered,true);assert.equal(paper,false);assert.equal(img.style.visibility,'hidden');assert.equal(preloads.at(-1).src,'page/1');load();
 key('i');assert.equal(filtered,false);assert.equal(paper,false);assert.equal(requests,1);assert.equal(img.style.visibility,'visible');
 key('i');assert.equal(filtered,true);
@@ -768,13 +791,26 @@ key('i');assert.equal(filtered,false);assert.equal(paper,false);assert.equal(req
 key('i');assert.equal(filtered,true);assert.equal(requests,3);assert.equal(url,'?p=2&invert=1');
 events.click({clientX:0});assert.equal(filtered,false);assert.equal(paper,true);load();
 key('i');assert.equal(filtered,false);assert.equal(paper,true);
-"#;
-        let mut node = Command::new("node").args(["-e", check]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        node.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-        let status = wait(&mut node, Duration::from_secs(30));
-        let mut errors = String::new();
-        node.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
-        assert!(status.is_some_and(|status| status.success()), "browser inversion: {errors}");
+"#,
+        );
+    }
+
+    #[test]
+    fn a_right_to_left_reader_turns_forward_to_the_left() {
+        let state = serving(vec![fake_book("manga", vec![None; 4])]);
+        for (query, want) in [("rtl=1", "rtl=true,"), ("", "rtl=false,"), ("rtl=yes", "rtl=false,")] {
+            let text: String = body(&get(&state, &format!("/secret/b/0/?{query}"))).split_whitespace().collect();
+            assert!(text.contains(want), "{query}");
+        }
+        check_in_node(
+            &reader_page("Manga", 1, false, true, &[true; 4]),
+            r#"
+key('ArrowLeft');assert.equal(src,'page/2');key('h');assert.equal(src,'page/3');
+key('ArrowRight');assert.equal(src,'page/2');key('l');assert.equal(src,'page/1');key(' ');assert.equal(src,'page/2');
+events.click({clientX:0});assert.equal(src,'page/3');events.click({clientX:99});assert.equal(src,'page/2');
+assert.equal(url,'?p=2&rtl=1');
+"#,
+        );
     }
 
     /// Waits for `child` until `limit`, then kills it.
