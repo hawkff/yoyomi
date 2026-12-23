@@ -27,11 +27,12 @@ crossbeam-channel = "0.5.17"
 crossterm = "0.29.0"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 encoding_rs = "0.8.35"
-fast_image_resize = "6.1.0"
+fast_image_resize = "6.2.0"
 flate2 = "1.1.11"
 fontdb = { version = "0.23.0", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "pnm", "webp"] }
 libc = "0.2.191"
+mimalloc = { version = "3.7.3", default-features = false }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -54,22 +55,27 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # crossterm uses 0.12, so one version serves the whole build
 parking_lot = "0.12.5"
 png = "0.18.1"
-quick-xml = { version = "0.42.0", features = ["escape-html"] }
+quick-xml = { version = "0.43.0", features = ["escape-html"] }
 ratatui = "0.30.2"
-rars = { version = "0.12.4", default-features = false }
+rars = { version = "0.13.6", default-features = false }
 roxmltree = "0.21.2"
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "stdio", "termios"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.24"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
-zip = { version = "9.5.1", default-features = false, features = ["deflate", "deflate64"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate", "deflate64"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

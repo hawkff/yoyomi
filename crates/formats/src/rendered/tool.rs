@@ -1,5 +1,5 @@
-//! Runs poppler and djvulibre tools with bounded output, a time limit and
-//! cancellation.
+//! Runs poppler, djvulibre and antiword with bounded output, a time limit
+//! and cancellation.
 
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
@@ -18,13 +18,12 @@ const MAX_DIAGNOSTICS: u64 = 4 << 10;
 /// How many characters of stderr a failure message keeps.
 const MAX_MESSAGE_CHARS: usize = 200;
 
-/// How often a running tool, or a request waiting for one, checks its stop
-/// tokens.
-pub(super) const POLL: Duration = Duration::from_millis(5);
+/// How often a running tool checks its stop tokens.
+const POLL: Duration = Duration::from_millis(5);
 
 /// Runs `command` and returns its stdout, which may not exceed `limit` bytes.
 /// Any of `stops` kills the tool, as does `TOOL_TIMEOUT`.
-pub(super) fn run(command: &mut Command, limit: usize, stops: &[&Cancel]) -> Result<Vec<u8>> {
+pub fn run(command: &mut Command, limit: usize, stops: &[&Cancel]) -> Result<Vec<u8>> {
     run_within(command, limit, TOOL_TIMEOUT, stops)
 }
 

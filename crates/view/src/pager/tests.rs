@@ -10,13 +10,15 @@ use yoyomi_core::{CellSize, Error, ImageIds, PageKind, PageRect, Pixels, Rgb, Rg
 use super::*;
 
 /// A book of `size` pages whose red channel holds the page index. It records
-/// its decodes, fails on `failing`, and holds the first decode of `held` until
-/// its request is cancelled or `released` is set.
+/// its decodes, fails on `failing`, or panics there once `panicking` is set,
+/// and holds the first decode of `held` until its request is cancelled or
+/// `released` is set.
 struct FakeBook {
     path: PathBuf,
     len: usize,
     size: (u32, u32),
     failing: Option<usize>,
+    panicking: AtomicBool,
     held: Mutex<Option<usize>>,
     holding: AtomicBool,
     released: AtomicBool,
@@ -60,6 +62,9 @@ impl Book for FakeBook {
             }
         }
         if self.failing == Some(page) {
+            if self.panicking.load(Ordering::SeqCst) {
+                panic!("a decoder bug");
+            }
             return Err(Error::Decode("broken page".into()));
         }
         Ok(Arc::new(RgbaImage::from_pixel(self.size.0, self.size.1, [page as u8, 0, 0, 255].into())))
@@ -123,6 +128,7 @@ fn rig_with(kind: RendererKind, len: usize, tmux: bool, failing: Option<usize>, 
         len,
         size,
         failing,
+        panicking: AtomicBool::new(false),
         held: Mutex::new(held),
         holding: AtomicBool::new(false),
         released: AtomicBool::new(false),
@@ -417,6 +423,16 @@ fn a_failing_page_reports_its_error() {
     rig.pager.show(request(3, false));
     let single = shown(rig.settle());
     assert!(single.scene.layers.is_empty() && single.errors.len() == 1);
+}
+
+#[test]
+fn a_page_whose_decode_panics_reports_it() {
+    let mut rig = rig_with(RendererKind::Kitty, 6, false, Some(3), None, (1, 1));
+    rig.book.panicking.store(true, Ordering::SeqCst);
+    rig.pager.show(request(2, true));
+    let spread = shown(rig.settle());
+    assert_eq!(spread.scene.layers.len(), 1, "the page that panicked leaves its slot empty");
+    assert_eq!(spread.errors, ["page 4: panicked: a decoder bug"]);
 }
 
 #[test]

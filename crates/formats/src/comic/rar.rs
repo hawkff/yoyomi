@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::thread;
 
 use parking_lot::{Condvar, Mutex};
+use rars::volume_name::{self, VolumeNaming};
 use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
 use yoyomi_core::{Cancel, Error, MAX_PAGE_BYTES, Result};
 
-use super::{CANCEL_POLL, Entry, lock_or_cancel};
+use super::Entry;
+use crate::{CANCEL_POLL, lock_or_cancel};
 
 pub(super) struct Rar {
     volumes: Arc<[rars::Archive]>,
@@ -46,11 +48,11 @@ impl Rar {
             result => result.map_err(rar_error)?,
         };
         let mut size = fs::metadata(path)?.len();
-        let new_numbering = first.as_rar50().is_some() || first.as_rar15_40().is_some_and(|a| a.main.uses_new_numbering());
+        let naming = first.volume_naming();
         let mut volumes = vec![first];
         let mut last = path.to_path_buf();
-        while volumes.last().is_some_and(is_volume)
-            && let Some(next) = next_volume(&last, new_numbering).filter(|next| next.is_file())
+        while volumes.last().is_some_and(|volume| volume.has_next_volume() != Some(false))
+            && let Some(next) = next_volume(&last, naming).filter(|next| next.is_file())
         {
             size += fs::metadata(&next)?.len();
             volumes.push(rars::ArchiveReader::read_path(&next).map_err(rar_error)?);
@@ -87,7 +89,7 @@ impl Rar {
         if !self.sequential {
             return self.read_plain(index, cancel);
         }
-        let _request = lock_or_cancel(&self.requests, cancel)?;
+        let _request = lock_or_cancel(&self.requests, &[cancel])?;
         if self.closing.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -300,56 +302,29 @@ fn entry_name(name: &str) -> String {
     name.replace('\\', "/")
 }
 
-fn is_volume(archive: &rars::Archive) -> bool {
-    archive.as_rar13().is_some_and(|a| a.main.is_volume())
-        || archive.as_rar15_40().is_some_and(|a| a.main.is_volume())
-        || archive.as_rar50().is_some_and(|a| a.main.is_volume())
-}
-
-/// The volume after `path`: in the new numbering `name.part1.rar` is
-/// followed by `name.part2.rar`, and in the old one `name.rar` by `name.r00`,
-/// then `name.r01`, with `name.r99` carrying into `name.s00`.
-fn next_volume(path: &Path, new_numbering: bool) -> Option<PathBuf> {
-    let name = path.file_name()?.to_str()?;
-    let (stem, ext) = name.rsplit_once('.')?;
-    let next = if new_numbering {
-        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        format!("{}.{ext}", increment(stem, digits)?)
-    } else if let &[letter, tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = ext.as_bytes()
-        && letter.is_ascii_alphabetic()
-    {
-        let number = (tens - b'0') * 10 + (ones - b'0') + 1;
-        let (letter, number) = if number == 100 { (letter + 1, 0) } else { (letter, number) };
-        if !letter.is_ascii_alphabetic() {
-            return None;
-        }
-        format!("{stem}.{}{number:02}", char::from(letter))
-    } else {
-        format!("{stem}.r00")
-    };
-    Some(path.with_file_name(next))
-}
-
-/// Adds one to the number in the last `width` bytes of `s`, keeping its width.
-fn increment(s: &str, width: usize) -> Option<String> {
-    if width == 0 {
-        return None;
+/// The volume after `path`: in part naming `name.part1.cbr` is followed by
+/// `name.part2.cbr`, and in old naming `name.cbr` by `name.r00`, then
+/// `name.r01`, with `name.r99` carrying into `name.s00`. rars names parts
+/// only with a `.rar` extension, so the part number is counted here.
+fn next_volume(path: &Path, naming: VolumeNaming) -> Option<PathBuf> {
+    if naming == VolumeNaming::Old {
+        // Any name rars does not read as `.rNN`, such as `.cbr`, starts the set.
+        let index = volume_name::parse(path).filter(|name| name.naming == VolumeNaming::Old).and_then(|name| name.index).unwrap_or(0);
+        return volume_name::old_style(path, index + 1);
     }
-    let (head, number) = s.split_at(s.len() - width);
-    let number = number.parse::<u64>().ok()? + 1;
-    Some(format!("{head}{number:0width$}"))
+    let (stem, ext) = path.file_name()?.to_str()?.rsplit_once('.')?;
+    let head = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &stem[head.len()..];
+    let number = digits.parse::<u64>().ok()? + 1;
+    Some(path.with_file_name(format!("{head}{number:0width$}.{ext}", width = digits.len())))
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::tests::assert_cancel_unblocks;
+    use super::super::tests::{assert_cancel_unblocks, fixture};
     use super::*;
-
-    fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
-    }
 
     fn open(name: &str) -> (Rar, Vec<Entry>) {
         Rar::open(&fixture(name)).unwrap().unwrap()
@@ -467,16 +442,20 @@ mod tests {
 
     #[test]
     fn volume_names_count_up() {
-        let next = |name: &str, new| next_volume(Path::new(name), new).unwrap().to_str().unwrap().to_owned();
-        assert_eq!(next("dir/split.part1.rar", true), "dir/split.part2.rar");
-        assert_eq!(next("book.part09.cbr", true), "book.part10.cbr");
-        assert_eq!(next("Batman 01.rar", false), "Batman 01.r00");
-        assert_eq!(next("book.r09", false), "book.r10");
-        assert_eq!(next("book.r99", false), "book.s00");
-        assert_eq!(next("BOOK.S41", false), "BOOK.S42");
-        assert_eq!(next("book.s99", false), "book.t00");
-        assert_eq!(next_volume(Path::new("book.z99"), false), None);
-        assert_eq!(next_volume(Path::new("book.rar"), true), None);
+        use VolumeNaming::{Old, Part};
+        let next = |name: &str, naming| next_volume(Path::new(name), naming).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(next("dir/split.part1.rar", Part), "dir/split.part2.rar");
+        assert_eq!(next("book.part09.cbr", Part), "book.part10.cbr");
+        assert_eq!(next("Batman 01.rar", Old), "Batman 01.r00");
+        assert_eq!(next("Batman 01.cbr", Old), "Batman 01.r00");
+        assert_eq!(next("BOOK.RAR", Old), "BOOK.R00");
+        assert_eq!(next("odd.part01.rar", Old), "odd.part01.r00");
+        assert_eq!(next("book.r09", Old), "book.r10");
+        assert_eq!(next("book.r99", Old), "book.s00");
+        assert_eq!(next("BOOK.S41", Old), "BOOK.S42");
+        assert_eq!(next("book.s99", Old), "book.t00");
+        assert_eq!(next_volume(Path::new("book.z99"), Old), None);
+        assert_eq!(next_volume(Path::new("book.rar"), Part), None);
     }
 
     /// A RAR 1.5 volume holding one stored file, its main header without the
@@ -508,18 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn old_numbered_volumes_carry_into_the_next_letter() {
-        let dir = tempfile::tempdir().unwrap();
-        for (i, (volume, entry)) in [("book.r99", "a.bin"), ("book.s00", "b.bin"), ("book.s01", "c.bin")].into_iter().enumerate() {
-            fs::write(dir.path().join(volume), old_volume(i == 0, entry, entry.as_bytes())).unwrap();
+    fn old_numbered_volumes_open_in_order() {
+        // Past `.r99` the letter carries; upper case names, as RAR writes
+        // them for `BOOK.RAR`, keep their case.
+        for set in [["book.r99", "book.s00", "book.s01"], ["BOOK.RAR", "BOOK.R00", "BOOK.R01"]] {
+            let dir = tempfile::tempdir().unwrap();
+            for (i, (volume, entry)) in set.into_iter().zip(["a.bin", "b.bin", "c.bin"]).enumerate() {
+                fs::write(dir.path().join(volume), old_volume(i == 0, entry, entry.as_bytes())).unwrap();
+            }
+            let (rar, entries) = Rar::open(&dir.path().join(set[0])).unwrap().unwrap();
+            assert_eq!(rar.volumes.len(), 3, "{set:?}");
+            for (entry, name) in entries.iter().zip(["a.bin", "b.bin", "c.bin"]) {
+                assert_eq!(entry.name, name);
+                assert_eq!(read(&rar, entry).unwrap(), name.as_bytes());
+            }
+            assert_eq!(entries.len(), 3);
         }
-        let (rar, entries) = Rar::open(&dir.path().join("book.r99")).unwrap().unwrap();
-        assert_eq!(rar.volumes.len(), 3);
-        for (entry, name) in entries.iter().zip(["a.bin", "b.bin", "c.bin"]) {
-            assert_eq!(entry.name, name);
-            assert_eq!(read(&rar, entry).unwrap(), name.as_bytes());
-        }
-        assert_eq!(entries.len(), 3);
     }
 
     #[test]

@@ -5,49 +5,21 @@ mod natsort;
 mod rar;
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, check_size, decode, decoded_size, image};
 use zip::ZipArchive;
 
 use crate::rendered::encoded::png;
-use crate::{Opened, TextFormat};
+use crate::{Opened, TextFormat, file_name, is_hidden, lock_or_cancel, zip_archive};
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
 
 /// The most bytes ComicInfo.xml may take.
 const MAX_METADATA_BYTES: usize = 1 << 20;
-
-/// How often a waiting request looks at its `Cancel`, which has no way to
-/// wake it.
-const CANCEL_POLL: Duration = Duration::from_millis(10);
-
-/// The read buffer under a ZIP archive. On a share without a page cache
-/// every read that reaches the file is a network round trip, and the zip
-/// crate reads the central directory one field at a time. Through 1 MiB the
-/// directory of a large archive arrives in one or two round trips, and a
-/// page in about one per MiB.
-const ZIP_BUFFER_BYTES: usize = 1 << 20;
-
-/// Reads the directory of the ZIP archive in `reader` through the buffer.
-fn zip_archive<R: Read + Seek>(reader: R) -> zip::result::ZipResult<ZipArchive<BufReader<R>>> {
-    ZipArchive::new(BufReader::with_capacity(ZIP_BUFFER_BYTES, reader))
-}
-
-/// Locks `mutex`, giving up once `cancel` fires, so a cancelled request
-/// never waits out another request's decode.
-fn lock_or_cancel<'a, T>(mutex: &'a Mutex<T>, cancel: &Cancel) -> Result<MutexGuard<'a, T>> {
-    loop {
-        cancel.check()?;
-        if let Some(guard) = mutex.try_lock_for(CANCEL_POLL) {
-            return Ok(guard);
-        }
-    }
-}
 
 /// A file inside an archive.
 #[derive(Clone, Debug)]
@@ -69,7 +41,7 @@ enum Archive {
 /// formats. Returns `None` when the file is neither ZIP nor RAR, so `open`
 /// can try other formats.
 pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
-    let file_name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let file_name = file_name(path);
     let (archive, entries) = match zip_archive(File::open(path)?) {
         Ok(zip) => {
             let mut entries = Vec::new();
@@ -117,11 +89,6 @@ pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
     Ok(Some(Opened::Book(Arc::new(comic))))
 }
 
-/// Junk entries: AppleDouble forks, hidden files and `__MACOSX` folders.
-fn is_hidden(name: &str) -> bool {
-    name.contains("__MACOSX/") || base_name(name).starts_with('.')
-}
-
 fn is_page(name: &str) -> bool {
     !is_hidden(name) && IMAGE_EXTENSIONS.iter().any(|ext| extension(name).eq_ignore_ascii_case(ext))
 }
@@ -152,7 +119,7 @@ impl Comic {
         self.closed.check()?;
         let data = match &self.archive {
             Archive::Zip(zip) => {
-                let mut zip = lock_or_cancel(zip, cancel)?;
+                let mut zip = lock_or_cancel(zip, &[cancel])?;
                 let file = zip.as_mut().ok_or(Error::Cancelled)?.by_index(entry.index).map_err(|e| Error::Format(format!("{}: {e}", entry.name)))?;
                 // shortcut: entries decompress one at a time under the lock;
                 // give each read its own file handle if parallel reads matter.
@@ -253,10 +220,10 @@ impl Book for Comic {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::io::{self, Cursor, SeekFrom, Write};
+    use std::io::{self, Cursor, Seek, SeekFrom, Write};
     use std::rc::Rc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use yoyomi_core::image::{ImageFormat, RgbaImage};
     use zip::write::SimpleFileOptions;
@@ -264,7 +231,7 @@ mod tests {
 
     use super::*;
 
-    fn fixture(name: &str) -> PathBuf {
+    pub(super) fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
     }
 

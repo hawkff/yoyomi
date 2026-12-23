@@ -6,24 +6,21 @@ use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use cosmic_text::{FontSystem, SwashCache, SwashContent};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use yoyomi_core::image::{ImageFormat, Rgba, RgbaImage};
 use yoyomi_core::{
     Book, Cancel, Chapter, Encoded, Error, Link, LinkSpan, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextBox, TextLayer, TextLine, check_size,
     decode, decoded_size, image,
 };
+use yoyomi_formats::lock_or_cancel;
 use zip::ZipArchive;
 
 use crate::layout::{Layout, Line, LinkRange, PAGE_HEIGHT, PAGE_WIDTH, Page, Resource, Source, invalid, read_bounded, zip_entry};
 
 /// How many text layers a book keeps.
 const MAX_TEXT_LAYERS: usize = 64;
-
-/// How often a waiting request looks at its `Cancel`.
-const CANCEL_POLL: Duration = Duration::from_millis(10);
 
 pub(crate) struct TextBook {
     path: PathBuf,
@@ -50,6 +47,7 @@ impl TextBook {
         zip: Option<ZipArchive<BufReader<File>>>,
         chapters: Result<Vec<Chapter>, String>,
     ) -> TextBook {
+        let fonts = layout.fonts.into_iter().next().expect("a layout holds fonts");
         let title = if title.is_empty() { path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned()) } else { title };
         TextBook {
             path: path.to_owned(),
@@ -58,7 +56,7 @@ impl TextBook {
             anchors: layout.anchors,
             chapters,
             zip: Mutex::new(zip),
-            raster: Mutex::new((layout.fonts, SwashCache::new())),
+            raster: Mutex::new((fonts, SwashCache::new())),
             layers: Mutex::new(VecDeque::new()),
             closed: Cancel::new(),
         }
@@ -82,7 +80,7 @@ impl TextBook {
         match &resource.source {
             Source::Memory(data) => Ok(data.clone()),
             Source::Zip(index) => {
-                let mut zip = lock_or_cancel(&self.zip, cancel)?;
+                let mut zip = lock_or_cancel(&self.zip, &[cancel])?;
                 let zip = zip.as_mut().ok_or(Error::Cancelled)?;
                 let data = read_bounded(zip_entry(zip, *index)?, MAX_PAGE_BYTES).map_err(|e| invalid(format!("{}: {e}", resource.name)))?;
                 Ok(data.into())
@@ -95,7 +93,7 @@ impl TextBook {
         cancel.check()?;
         self.closed.check()?;
         let mut canvas = RgbaImage::from_pixel(PAGE_WIDTH, PAGE_HEIGHT, Rgba([255, 255, 255, 255]));
-        let mut raster = lock_or_cancel(&self.raster, cancel)?;
+        let mut raster = lock_or_cancel(&self.raster, &[cancel])?;
         let (fonts, swash) = &mut *raster;
         for line in lines.iter().flat_map(|line| std::iter::once(line).chain(&line.annotations)) {
             cancel.check()?;
@@ -213,16 +211,6 @@ fn on_white(picture: &mut RgbaImage) {
             *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
         }
         p.0[3] = 255;
-    }
-}
-
-/// Locks `mutex`, giving up once `cancel` fires.
-fn lock_or_cancel<'a, T>(mutex: &'a Mutex<T>, cancel: &Cancel) -> Result<MutexGuard<'a, T>> {
-    loop {
-        cancel.check()?;
-        if let Some(guard) = mutex.try_lock_for(CANCEL_POLL) {
-            return Ok(guard);
-        }
     }
 }
 

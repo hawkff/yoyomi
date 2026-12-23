@@ -2,23 +2,19 @@
 //! real pager, strip and kitty renderer on books from `testdata/`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, at, never, select, unbounded};
+use crossbeam_channel::{Receiver, at, never, select};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
 use ratatui::style::Color;
-use ratatui::{TerminalOptions, Viewport};
 use yoyomi_core::{CellSize, ImageIds, Layer};
-use yoyomi_render::{Kitty, Terminal};
-use yoyomi_state::Positions;
+use yoyomi_render::Kitty;
 use yoyomi_view::{Resident, ViewEvent};
 
 use crate::app::App;
-use crate::app::tests::keys;
-use crate::draw::tests::{Recorder, render};
+use crate::app::tests::{app_on, fixture, keys};
+use crate::draw::tests::{Recorder, recording, render};
 use crate::draw::write_frame;
 
 /// The longest any test waits for the views.
@@ -38,21 +34,16 @@ struct Session {
 }
 
 impl Session {
-    fn open(fixture: &str) -> Self {
-        Self::open_on(fixture, Kitty::new(CellSize::FALLBACK, false))
+    fn open(name: &str) -> Self {
+        Self::open_on(name, Kitty::new(CellSize::FALLBACK, false))
     }
 
-    fn open_on(fixture: &str, renderer: Kitty) -> Self {
-        let (events, received) = unbounded();
-        let (view_events, view_received) = unbounded();
+    fn open_on(name: &str, renderer: Kitty) -> Self {
         let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), false));
-        let renderer = Arc::new(renderer);
-        let mut app = App::new(renderer, Terminal::default(), resident.clone(), Positions::load_from(None), events, view_events, (80, 24));
-        app.open_books(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(fixture)]);
+        let (mut app, received, view_received) = app_on(Arc::new(renderer), resident.clone(), (80, 24));
+        app.open_books(&[fixture(name)]);
         app.on_event(received.recv_timeout(WAIT).expect("the book opens"));
-        let written = Recorder::default();
-        let options = TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)) };
-        let terminal = ratatui::Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+        let (terminal, written) = recording(80, 24);
         let mut session = Session { app, resident, view_received, terminal, written, seen: 0, uploaded: Vec::new() };
         session.frame();
         session

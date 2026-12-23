@@ -32,19 +32,15 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// The tesseract language: `YOYOMI_OCR_LANG`, or `eng`.
-pub fn ocr_lang() -> String {
+fn ocr_lang() -> String {
     env::var("YOYOMI_OCR_LANG").ok().filter(|lang| !lang.is_empty()).unwrap_or_else(|| "eng".to_owned())
 }
 
 /// Recognizes the text of `page` with tesseract in `ocr_lang()`. `cancel`
-/// kills the run, as does a run past 90 seconds.
-pub fn recognize(page: &RgbaImage, cancel: &Cancel) -> Result<String> {
-    recognize_in(page, cancel, &Mutex::new(None))
-}
-
-/// `recognize`, with the tesseract child held in `running` while it runs, so
-/// `kill_running` can stop it from another thread.
-pub(crate) fn recognize_in(page: &RgbaImage, cancel: &Cancel, running: &Mutex<Option<Child>>) -> Result<String> {
+/// kills the run, as does a run past 90 seconds. The child stays in
+/// `running` while it runs, so `kill_running` can stop it from another
+/// thread.
+pub(crate) fn recognize(page: &RgbaImage, cancel: &Cancel, running: &Mutex<Option<Child>>) -> Result<String> {
     cancel.check()?;
     let tool_error = |message: String| Error::Tool { tool: "tesseract".to_owned(), message };
     let mut png = Vec::new();

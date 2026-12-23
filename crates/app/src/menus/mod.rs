@@ -113,12 +113,16 @@ impl Menu {
     }
 
     /// Takes the rows of `fresh` and keeps the filter and the input. A
-    /// bookmark menu keeps its place; a chapter menu takes the place of
-    /// `fresh`, the current chapter.
+    /// bookmark menu keeps its place; a chapter menu selects the current
+    /// chapter of `fresh` when the filter keeps it, else the best match.
     pub fn refresh(&mut self, fresh: Menu, screen_rows: u16) {
-        let (cursor, top) = if self.kind == Kind::Bookmarks { (self.cursor, self.top) } else { (fresh.cursor, fresh.top) };
+        let current = if self.kind == Kind::Chapters { fresh.selected() } else { None };
+        let (cursor, top) = if current.is_some() { (0, 0) } else { (self.cursor, self.top) };
         *self = Menu { filter: mem::take(&mut self.filter), input: mem::take(&mut self.input), cursor, top, ..fresh };
         self.apply_filter();
+        if let Some(current) = current {
+            self.cursor = self.items.iter().position(|item| *item == current).unwrap_or(0);
+        }
         self.move_by(0, screen_rows);
     }
 
@@ -151,11 +155,8 @@ impl Menu {
     }
 
     fn move_by(&mut self, delta: isize, screen_rows: u16) {
-        if self.items.is_empty() {
-            return;
-        }
         let rows = list_rows(screen_rows);
-        self.cursor = self.cursor.saturating_add_signed(delta).min(self.items.len() - 1);
+        self.cursor = self.cursor.saturating_add_signed(delta).min(self.items.len().saturating_sub(1));
         self.top = self.top.min(self.cursor).max((self.cursor + 1).saturating_sub(rows));
     }
 
@@ -206,6 +207,8 @@ impl Menu {
                 "esc" | "q" | "tab" | "F" => return Action::Close,
                 "j" | "down" => self.move_by(1, screen_rows),
                 "k" | "up" => self.move_by(-1, screen_rows),
+                "J" | "pgdown" => self.move_by(list_rows(screen_rows) as isize, screen_rows),
+                "K" | "pgup" => self.move_by(-(list_rows(screen_rows) as isize), screen_rows),
                 "g" => self.move_by(isize::MIN, screen_rows),
                 "G" => self.move_by(isize::MAX, screen_rows),
                 "/" => self.input = Input::Filter,
@@ -235,6 +238,8 @@ impl Menu {
         lines.push(head);
         if self.loading {
             lines.push(vec![("  loading chapters…".to_owned(), dim)]);
+        } else if self.all.is_empty() {
+            lines.push(vec![("  (no bookmarks · b marks a page)".to_owned(), dim)]);
         } else if self.items.is_empty() {
             lines.push(vec![("  (no matches)".to_owned(), dim)]);
         }
@@ -295,19 +300,28 @@ fn pad(text: String, cols: usize) -> String {
 /// match.
 fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
     let query: Vec<char> = query.to_lowercase().chars().collect();
-    let (mut first, mut last, mut matched) = (None, 0, 0);
-    for (i, c) in text.to_lowercase().chars().enumerate() {
-        if matched < query.len() && c == query[matched] {
-            first = first.or(Some(i));
-            last = i;
-            matched += 1;
+    let Some(&head) = query.first() else { return Some(0) };
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    // The greedy match from each start where the query begins. A start that
+    // cannot finish, or that alone scores worse than the best, ends the search.
+    let mut best: Option<usize> = None;
+    // Where each character of the query matched last. A later start matches
+    // no earlier, so every one of them passes over the text once.
+    let mut at = vec![0; query.len()];
+    'starts: for first in (0..text.len()).filter(|&i| text[i] == head) {
+        if best.is_some_and(|best| first >= best) {
+            break;
         }
+        at[0] = first;
+        for i in 1..query.len() {
+            at[i] = at[i].max(at[i - 1] + 1);
+            let Some(ahead) = text[at[i]..].iter().position(|&c| c == query[i]) else { break 'starts };
+            at[i] += ahead;
+        }
+        let score = (at[query.len() - 1] - first + 1 - query.len()) * 4 + first;
+        best = Some(best.map_or(score, |best| best.min(score)));
     }
-    if matched < query.len() {
-        return None;
-    }
-    let Some(first) = first else { return Some(0) };
-    Some((last - first + 1 - query.len()) * 4 + first)
+    best
 }
 
 #[cfg(test)]
@@ -337,6 +351,10 @@ mod tests {
         assert_eq!(fuzzy_score("LAST", "the last"), Some(4));
         assert_eq!(fuzzy_score("lt", "last"), Some(8));
         assert_eq!(fuzzy_score("ab", "ba"), None);
+        assert_eq!(fuzzy_score("ep", "Chapter: Epilogue"), Some(9), "the most compact match, not the first");
+        assert_eq!(fuzzy_score("abc", "a b abxc a_bc abc"), Some(8));
+        let long = 1 << 20;
+        assert_eq!(fuzzy_score("ab", &("a".repeat(long) + "b")), Some(long - 1), "a long label takes one pass");
         let items =
             ["alpha beta", "abc", "xab"].map(|label| Item { label: label.into(), detail: String::new(), page: 0, book: None, name: String::new() });
         let mut menu = Menu::new(Kind::Chapters, String::new(), items.to_vec(), 0);
@@ -400,6 +418,17 @@ mod tests {
     }
 
     #[test]
+    fn menus_turn_a_screen_at_a_time() {
+        let marks: Vec<Mark> = (0..30).map(|page| mark("Akira", "", page)).collect();
+        let mut menu = Menu::bookmarks(&marks);
+        // Ten screen rows show seven items.
+        for (key, want) in [("J", 7), ("pgdown", 14), ("K", 7), ("pgup", 0), ("K", 0), ("G", 29), ("J", 29)] {
+            menu.key(key, 10);
+            assert_eq!(menu.cursor, want, "{key}");
+        }
+    }
+
+    #[test]
     fn bookmarks_rename_and_delete_the_selected_mark() {
         let mut menu = Menu::bookmarks(&[mark("Akira", "", 4), mark("Berserk", "eclipse", 82)]);
         assert_eq!(labels(&menu)[0], format!("Akira{} p.5     2023-11-14", " ".repeat(31)));
@@ -438,6 +467,7 @@ mod tests {
         assert_eq!(screen[1], "  (no matches)");
         assert_eq!(screen[3], " /z▏  fuzzy filter · enter keep · esc clear");
         assert_eq!(rows(&Menu::loading_chapters("Book"), 60, 8)[1], "  loading chapters…");
+        assert_eq!(rows(&Menu::bookmarks(&[]), 60, 8)[1], "  (no bookmarks · b marks a page)");
         assert_eq!(rows(&menu, 3, 1).len(), 1, "a tiny screen draws what fits");
     }
 
@@ -459,6 +489,19 @@ mod tests {
         }
         assert_eq!(menu.items.iter().map(|item| item.page).collect::<Vec<_>>(), [4]);
         assert!(!labels(&menu)[0].contains("ending"));
+    }
+
+    #[test]
+    fn an_outline_that_loads_under_a_filter_selects_the_current_chapter() {
+        let outline: Vec<Chapter> = (0..30).map(|i| chapter(&format!("Part {i}"), i, 0)).collect();
+        let mut menu = Menu::loading_chapters("Book");
+        menu.key("/", 24);
+        menu.key("2", 24);
+        menu.refresh(Menu::chapters("Book", &outline, 20, 24), 24);
+        assert_eq!(menu.selected().map(|item| item.page), Some(20));
+        menu.key("enter", 24);
+        menu.refresh(Menu::chapters("Book", &outline, 5, 24), 24);
+        assert_eq!(menu.selected().map(|item| item.page), menu.items.first().map(|item| item.page), "a filtered-out chapter selects the best match");
     }
 
     #[test]

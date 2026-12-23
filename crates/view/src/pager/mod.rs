@@ -13,7 +13,7 @@ use yoyomi_core::{
 };
 use yoyomi_render::MAX_CELLS;
 
-use crate::{Lease, Resident, Shown, Update, ViewEvent, next_source};
+use crate::{Lease, Resident, Shown, Update, ViewEvent, caught, next_source};
 
 #[cfg(test)]
 mod tests;
@@ -391,9 +391,8 @@ impl Pager {
 
     /// Renders the next page or spread, then the previous one, unless their
     /// frames pass `max_frames` or their pages would push the shown ones out
-    /// of the page cache. As in
-    /// `PageCache::room_to_preload`, each set of neighbors counts as many
-    /// pixels as the shown pages.
+    /// of the page cache. Each set of neighbors counts as many pixels as the
+    /// shown pages.
     fn ready_neighbors(&mut self, request: &PageRequest, shown: &[usize]) {
         let pixels: u64 =
             shown.iter().filter_map(|&page| self.book.cached(page)).map(|page| u64::from(page.width()) * u64::from(page.height())).sum();
@@ -459,7 +458,7 @@ impl Pager {
         self.jobs.spawn(priority, &cancel.clone(), move || {
             started.store(true, Ordering::SeqCst);
             let mut claim = Claim { lease: None, resident };
-            let result = render(&book, renderer.as_ref(), &mut claim, &key, &cancel, priority == Priority::Neighbor);
+            let result = caught(|| render(&book, renderer.as_ref(), &mut claim, &key, &cancel, priority == Priority::Neighbor));
             // A closed channel drops the event, and its claim gives the id back.
             let _ = events.send(ViewEvent::new(source, Rendered { job, key, result, claim }));
         });
@@ -496,12 +495,13 @@ fn render(book: &PageCache, renderer: &dyn Renderer, claim: &mut Claim, key: &Fr
 
 /// The page a turn by `delta` from `page` leads to: a spread moves two pages,
 /// and past the end it stops on the last pair rather than a lone last page.
-fn turn(page: usize, delta: isize, spread: bool, len: usize) -> usize {
+pub fn turn(page: usize, delta: isize, spread: bool, len: usize) -> usize {
     let last = len.saturating_sub(1) as isize;
     let page = page as isize;
     let step = if spread { 2 } else { 1 };
-    let delta = if spread && page + delta * step > last { (last - page) / step } else { delta };
-    (page + delta * step).clamp(0, last) as usize
+    let target = page.saturating_add(delta.saturating_mul(step));
+    let target = if spread && target > last { page + (last - page) / step * step } else { target };
+    target.clamp(0, last) as usize
 }
 
 fn text_cols(max: Grid) -> usize {

@@ -17,6 +17,7 @@ use yoyomi_core::{CellSize, Frame, Grid, ImageId, Renderer, RendererKind, Result
 
 use self::diacritics::DIACRITICS;
 use crate::ops::{invert, scale};
+use crate::png::opaque_rgb;
 
 /// The most rows or columns one image can span: the size of kitty's
 /// diacritic table.
@@ -154,20 +155,18 @@ impl Renderer for Kitty {
     /// three bytes a pixel for opaque images save a quarter of its memory.
     fn keep(&self, image: &RgbaImage, id: ImageId) -> Result<Frame> {
         let cell = self.cell_size();
-        let opaque = image.pixels().all(|pixel| pixel[3] == 255);
+        let rgb = opaque_rgb(image);
+        let format = if rgb.is_some() { 24 } else { 32 };
         let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
-        if opaque {
-            let rgb: Vec<u8> = image.pixels().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
-            zlib.write_all(&rgb)?;
-        } else {
-            zlib.write_all(image.as_raw())?;
-        }
+        zlib.write_all(rgb.as_deref().unwrap_or(image.as_raw()))?;
+        // Freed now, the copy's memory serves the upload, which would
+        // otherwise fault in fresh pages.
+        drop(rgb);
         let data = zlib.finish()?;
         let mut upload = Vec::with_capacity(data.len() / 3 * 4 + data.len() / CHUNK * 40 + 128);
         // As in `render`: an upload under an id in use replaces the image
         // and its placement whole.
         self.command(&mut upload, &format!("a=d,d=I,i={},q=2", id.0), &[]);
-        let format = if opaque { 24 } else { 32 };
         let (width, height) = image.dimensions();
         self.chunked(&mut upload, &format!("a=t,q=2,f={format},o=z,t=d,i={},s={width},v={height}", id.0), &data);
         let grid = Grid::new(cells_for(width, cell.w, u16::MAX), cells_for(height, cell.h, u16::MAX));
@@ -336,18 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn renders_while_the_cell_size_changes() {
-        let kitty = Kitty::new(CELL, false);
+    fn renderers_render_while_the_cell_size_changes() {
         let image = RgbaImage::new(8, 8);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let (kitty, half) = (Kitty::new(CELL, false), crate::HalfBlock::new(CELL));
+        for renderer in [&kitty as &dyn Renderer, &half] {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for i in 0..40 {
+                        renderer.set_cell_size(CellSize { w: f64::from(8 + i % 2), h: f64::from(16 + i % 2) });
+                    }
+                });
                 for i in 0..40 {
-                    kitty.set_cell_size(CellSize { w: f64::from(8 + i % 2), h: f64::from(16 + i % 2) });
+                    renderer.render(&image, ImageId(1), Grid::new(2, 2), i % 2 == 0).unwrap();
                 }
             });
-            for i in 0..40 {
-                kitty.render(&image, ImageId(1), Grid::new(2, 2), i % 2 == 0).unwrap();
-            }
-        });
+        }
     }
 }

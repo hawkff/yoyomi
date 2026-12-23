@@ -403,13 +403,9 @@ impl Reader {
         self.show();
     }
 
-    /// Turns by `delta` pages or spreads: past the end a spread stops on the
-    /// last pair rather than a lone last page.
+    /// Turns by `delta` pages or spreads, as `yoyomi_view::turn` does.
     fn turn(&mut self, delta: isize) {
-        let (last, page) = (self.book.len().saturating_sub(1) as isize, self.state.page as isize);
-        let step = if self.state.spread { 2 } else { 1 };
-        let delta = if self.state.spread && page + delta * step > last { (last - page) / step } else { delta };
-        self.state.page = (page + delta * step).clamp(0, last) as usize;
+        self.state.page = yoyomi_view::turn(self.state.page, delta, self.state.spread, self.book.len());
         self.state.offset = 0.0;
         self.show();
     }

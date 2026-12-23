@@ -1,18 +1,22 @@
 //! EPUB 2 and 3: the container, the package, the spine in reading order and
 //! the navigation document or NCX.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 
 use yoyomi_core::{Chapter, Error, Result};
+use yoyomi_formats::{is_hidden, zip_archive};
 
 use crate::book::TextBook;
-use crate::layout::{Layout, MAX_EPUB_DOCUMENT_BYTES, MAX_METADATA_BYTES, Package, Resource, Source, invalid, zip_archive};
+use crate::layout::{Layout, MAX_EPUB_DOCUMENT_BYTES, MAX_METADATA_BYTES, Package, Resource, Source, invalid};
 use crate::path::{clean, link_target, resolve};
 use crate::xml::{Node, OPS};
 
 const MAX_ENTRIES: usize = 10_000;
+/// How many bytes of documents wait parsed for their layout. A tree can take
+/// over forty times its source.
+const PARSE_AHEAD_BYTES: usize = 1 << 20;
 const CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const OPF: &str = "http://www.idpf.org/2007/opf";
 const NCX_MEDIA: &str = "application/x-dtbncx+xml";
@@ -24,9 +28,9 @@ struct Item {
     media: String,
 }
 
-/// Junk entries: AppleDouble forks, hidden files and `__MACOSX` folders.
-fn is_hidden(name: &str) -> bool {
-    name.contains("__MACOSX/") || name.rsplit('/').next().is_some_and(|base| base.starts_with('.'))
+/// Whether the layout reads `item` as markup rather than as a picture.
+fn is_document(item: &Item) -> bool {
+    matches!(item.media.as_str(), "application/xhtml+xml" | "image/svg+xml")
 }
 
 pub(crate) fn open(path: &Path) -> Result<TextBook> {
@@ -89,9 +93,13 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
     }
 
     let mut layout = Layout::new()?;
+    let spine = || opf.child("spine").children.iter().filter(|r| r.name.local == "itemref");
+    // Documents parse ahead of the layout, so all cores shape the text of small ones together.
+    let mut coming = spine().filter_map(|r| manifest.get(r.attr("idref"))).filter(|item| is_document(item));
+    let (mut parsed, mut parsed_bytes) = (VecDeque::new(), 0);
     let mut linear = false;
-    for itemref in opf.child("spine").children.iter().filter(|r| r.name.local == "itemref") {
-        let Item { name, media } = manifest
+    for itemref in spine() {
+        let item = manifest
             .get(itemref.attr("idref"))
             .ok_or_else(|| invalid(format!("EPUB spine references missing manifest item: {}", itemref.attr("idref"))))?;
         match itemref.attr("linear") {
@@ -99,11 +107,22 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
             "no" => {}
             _ => return Err(invalid("EPUB invalid spine linear value")),
         }
+        let Item { name, media } = item;
         let first = layout.pages.len();
         layout.anchor(name, first);
         match media.as_str() {
-            "application/xhtml+xml" | "image/svg+xml" => {
-                let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
+            _ if is_document(item) => {
+                while parsed_bytes < PARSE_AHEAD_BYTES
+                    && let Some(Item { name, .. }) = coming.next()
+                {
+                    let used = pkg.used;
+                    let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
+                    layout.foresee(&mut pkg, name, &doc, &resources);
+                    parsed_bytes += pkg.used - used;
+                    parsed.push_back((doc, pkg.used - used));
+                }
+                let (doc, bytes) = parsed.pop_front().expect("this document is parsed by now");
+                parsed_bytes -= bytes;
                 layout.document(&mut pkg, name, &doc, &resources).map_err(|e| invalid(format!("EPUB {name}: {e}")))?;
             }
             media if media.starts_with("image/") => layout.add_image(&mut pkg, name, &resources)?,

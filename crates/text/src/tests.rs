@@ -1,12 +1,10 @@
 //! Books opened end to end: EPUB, FB2 and DOCX books, their chapters and text
 //! selection. The fixtures are built here.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
@@ -20,10 +18,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::book::TextBook;
-use crate::layout::{
-    LinkRange, MARGIN, MAX_CONTENT_BYTES, MAX_METADATA_BYTES, PAGE_HEIGHT, PAGE_WIDTH, Package, Resource, Source, read_bounded, zip_archive,
-    zip_entry,
-};
+use crate::layout::{LinkRange, MARGIN, MAX_CONTENT_BYTES, MAX_METADATA_BYTES, PAGE_HEIGHT, PAGE_WIDTH, Package, Resource, Source};
 use crate::{docx, epub, fb2};
 
 type Entry = (String, Vec<u8>);
@@ -962,51 +957,4 @@ fn text_books_open_through_formats() {
     assert_eq!(book.page_text(1).unwrap(), ["Last note."]);
     book.close();
     assert!(book.page(0, &cancel()).is_err(), "a closed book drew a page");
-}
-
-/// A file that counts the reads reaching it, each one a round trip on a
-/// share.
-struct CountingFile {
-    file: File,
-    reads: Rc<Cell<usize>>,
-}
-
-impl Read for CountingFile {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reads.set(self.reads.get() + 1);
-        self.file.read(buf)
-    }
-}
-
-impl Seek for CountingFile {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
-#[test]
-fn book_archives_reach_the_file_in_large_reads() {
-    // An incompressible picture of 3 MiB behind 500 small documents.
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let picture: Vec<u8> = (0..3 << 20)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    let mut entries: Entries = (0..500).map(|i| entry(&format!("OPS/text/{i:03}.xhtml"), [i as u8; 100])).collect();
-    entries.push(entry("OPS/picture.png", &picture));
-    let (_dir, path) = write_zip(&entries, ".epub");
-
-    let reads = Rc::new(Cell::new(0));
-    let mut zip = zip_archive(CountingFile { file: File::open(&path).unwrap(), reads: reads.clone() }).unwrap();
-    assert_eq!(zip.len(), 501);
-    assert!(reads.get() <= 4, "opening took {} reads", reads.get());
-    for (index, data, most) in [(250, &[250u8; 100][..], 2), (500, &picture[..], 5)] {
-        reads.set(0);
-        assert_eq!(read_bounded(zip_entry(&mut zip, index).unwrap(), 4 << 20).unwrap(), data, "entry {index}");
-        assert!(reads.get() <= most, "entry {index} took {} reads", reads.get());
-    }
 }

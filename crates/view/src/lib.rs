@@ -10,12 +10,13 @@ mod strip;
 
 use std::any::Any;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use pager::{PageRequest, Pager};
+pub use pager::{PageRequest, Pager, turn};
 pub use resident::{Lease, Resident};
 pub use strip::{Strip, StripPosition, StripRequest};
-use yoyomi_core::{Scene, Upload};
+use yoyomi_core::{Error, Result, Scene, Upload};
 
 /// A frame ready to show.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +76,15 @@ impl fmt::Debug for ViewEvent {
 pub(crate) fn next_source() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What `work` returns, or an error when it panics. A job reports either, so
+/// the pager or strip waiting for its result does not wait forever.
+pub(crate) fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let message = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+        Err(Error::Format(format!("panicked: {}", message.unwrap_or("no message"))))
+    })
 }
 
 #[cfg(test)]

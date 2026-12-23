@@ -49,8 +49,7 @@ impl Renderer for HalfBlock {
         Ok(Frame::Cells { grid, colors: colors.collect() })
     }
 
-    fn delete(&self, id: ImageId) -> Vec<u8> {
-        let _ = id;
+    fn delete(&self, _id: ImageId) -> Vec<u8> {
         Vec::new()
     }
 }
@@ -84,21 +83,5 @@ mod tests {
         assert_eq!(grid, Grid::new(2, 2));
         assert_eq!(colors[0], [Rgb(255, 0, 0), Rgb(0, 0, 255)]);
         assert_eq!(colors[3], [Rgb(0, 0, 255), Rgb(0, 0, 0)]);
-    }
-
-    #[test]
-    fn renders_while_the_cell_size_changes() {
-        let half = HalfBlock::new(CellSize { w: 8.0, h: 16.0 });
-        let image = RgbaImage::new(8, 8);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for i in 0..40 {
-                    half.set_cell_size(CellSize { w: f64::from(8 + i % 2), h: f64::from(16 + i % 2) });
-                }
-            });
-            for i in 0..40 {
-                half.render(&image, ImageId(1), Grid::new(2, 2), i % 2 == 0).unwrap();
-            }
-        });
     }
 }

@@ -1,15 +1,17 @@
 //! Pagination: XHTML bodies laid out into fixed pages of shaped lines, with
 //! images on pages of their own. EPUB, FB2, DOCX and DOC all end up here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use cosmic_text::{
     Attrs, AttrsList, BufferLine, CacheKey, Ellipsize, Family, FontSystem, Hinting, LayoutGlyph, LayoutLine, LineEnding, Shaping, Style, Weight, Wrap,
 };
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 use yoyomi_core::{Chapter, Error, Result};
 use zip::ZipArchive;
 
@@ -29,6 +31,14 @@ pub(crate) const MAX_EPUB_DOCUMENT_BYTES: usize = 4 << 20;
 pub(crate) const MAX_CONTENT_BYTES: usize = 16 << 20;
 pub(crate) const MAX_METADATA_BYTES: usize = 1 << 20;
 const MAX_TOKENS: usize = 200_000;
+/// How many bytes of text get shaped ahead at a time, so a document past the
+/// page limit fails before all of it is shaped.
+const AHEAD_BYTES: usize = 256 << 10;
+/// The most paragraphs that wait to be shaped, more than most books have.
+/// It meets no page limit, and markup makes a paragraph from one byte.
+const MAX_AHEAD: usize = 1 << 17;
+/// The most threads that shape text.
+const MAX_SHAPERS: usize = 8;
 /// The most bytes and XML tokens of one FB2, DOCX or DOC document.
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 32 << 20;
 pub(crate) const MAX_DOCUMENT_TOKENS: usize = 2_000_000;
@@ -37,25 +47,8 @@ pub(crate) const MAX_DOCUMENT_TOKENS: usize = 2_000_000;
 /// outline depth.
 pub(crate) const DEPTH_ATTR: &str = "data-yoyomi-depth";
 
-/// The read buffer under a ZIP archive. On a share without a page cache
-/// every read that reaches the file is a network round trip, and the zip
-/// crate reads the central directory one field at a time. Through 1 MiB the
-/// directory of a large archive arrives in one or two round trips, and a
-/// picture in about one per MiB.
-const ZIP_BUFFER_BYTES: usize = 1 << 20;
-
-/// Reads the directory of the ZIP archive in `reader` through the buffer.
-pub(crate) fn zip_archive<R: Read + Seek>(reader: R) -> zip::result::ZipResult<ZipArchive<BufReader<R>>> {
-    ZipArchive::new(BufReader::with_capacity(ZIP_BUFFER_BYTES, reader))
-}
-
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Format(message.into())
-}
-
-/// The file name of `path`, which errors name the book by.
-pub(crate) fn file_name(path: &std::path::Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// Where a file of the book is.
@@ -213,7 +206,10 @@ impl Paragraph {
     /// Appends text with soft hyphens dropped, in NFC, with HTML whitespace
     /// collapsed; no-break spaces stay.
     pub fn write(&mut self, text: &str) {
-        for c in text.chars().filter(|&c| c != '\u{ad}').nfc() {
+        let kept = text.chars().filter(|&c| c != '\u{ad}');
+        // Most text is in NFC already, which is cheaper to see than to redo.
+        let (plain, normal) = if is_nfc_quick(kept.clone()) == IsNormalized::Yes { (Some(kept), None) } else { (None, Some(kept.nfc())) };
+        for c in plain.into_iter().flatten().chain(normal.into_iter().flatten()) {
             let c = if " \t\r\n\x0c".contains(c) {
                 if self.runes.last().is_none_or(|&last| last == ' ') {
                     continue;
@@ -323,6 +319,27 @@ fn freeze(glyphs: &[LayoutGlyph], runes: &[usize], x: f32, baseline: i32) -> Vec
         .collect()
 }
 
+/// A shaped line of a paragraph, its glyphs placed for a baseline at
+/// `PAGE_HEIGHT`; cosmic-text rounds glyph origins toward zero, so the
+/// baseline has to stay below the glyphs.
+struct Shaped {
+    glyphs: Vec<Glyph>,
+    first_rune: Option<usize>,
+    ascent: i32,
+    descent: i32,
+}
+
+impl Shaped {
+    /// The glyphs with their baseline `baseline` pixels down the page.
+    fn at(self, baseline: i32) -> Vec<Glyph> {
+        let mut glyphs = self.glyphs;
+        for glyph in &mut glyphs {
+            glyph.y += baseline - PAGE_HEIGHT as i32;
+        }
+        glyphs
+    }
+}
+
 /// One line of a ruby reading, before its band has a place on the page.
 struct Reading {
     text: String,
@@ -336,9 +353,51 @@ struct Reading {
     baseline: i32,
 }
 
+/// Shapes `text` in the bundled family, with fallback fonts for what it
+/// lacks, and wraps it at `width` pixels. Each emphasis styles its runs;
+/// `bold` makes all of the text bold.
+fn shape(fonts: &mut FontSystem, text: &str, emphasis: &[Emphasis], bold: bool, size: f32, width: f32) -> Vec<LayoutLine> {
+    let attrs = |italic: bool, bold: bool| {
+        let style = if italic { Style::Italic } else { Style::Normal };
+        Attrs::new().family(Family::Name(BUNDLED_FAMILY)).weight(if bold { Weight::BOLD } else { Weight::NORMAL }).style(style)
+    };
+    let mut list = AttrsList::new(&attrs(false, bold));
+    let bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    let byte = |rune: usize| bytes.get(rune).copied().unwrap_or(text.len());
+    for (i, e) in emphasis.iter().enumerate() {
+        let end = emphasis.get(i + 1).map_or(text.len(), |next| byte(next.start));
+        list.add_span(byte(e.start)..end, &attrs(e.italic, bold || e.bold));
+    }
+    let mut line = BufferLine::new(text, LineEnding::None, list, Shaping::Advanced);
+    line.layout(fonts, size, Some(width), Wrap::WordOrGlyph, Ellipsize::None, None, 8, Hinting::Disabled).to_vec()
+}
+
+fn shape_paragraph(fonts: &mut FontSystem, p: &Shapable) -> Vec<Shaped> {
+    let runes = rune_indexes(&p.text);
+    let lines = shape(fonts, &p.text, &p.emphasis, p.heading, if p.heading { 40.0 } else { 32.0 }, TEXT_WIDTH);
+    let shaped = lines.iter().map(|line| Shaped {
+        glyphs: freeze(&line.glyphs, &runes, 0.0, PAGE_HEIGHT as i32),
+        first_rune: first_rune(line, &runes),
+        ascent: line.max_ascent.ceil() as i32,
+        descent: line.max_descent.ceil() as i32,
+    });
+    shaped.collect()
+}
+
+/// The text of a paragraph and what decides the shape of its lines.
+#[derive(PartialEq)]
+struct Shapable {
+    text: String,
+    emphasis: Vec<Emphasis>,
+    heading: bool,
+}
+
 /// The book under construction: its pages, anchors and chapters.
+#[derive(Default)]
 pub(crate) struct Layout {
-    pub fonts: FontSystem,
+    /// One font system per thread that shapes text. They hold the same
+    /// fonts under the same ids.
+    pub fonts: Vec<FontSystem>,
     pub pages: Vec<Page>,
     /// Document name, or name#id, to the page it leads to.
     pub anchors: HashMap<String, usize>,
@@ -350,20 +409,79 @@ pub(crate) struct Layout {
     pending: Vec<(String, usize)>,
     /// SVG resources being read, against cycles.
     active_images: HashSet<String>,
+    /// Only collects paragraphs into `ahead`, for `foresee`.
+    scouting: bool,
+    /// The paragraphs to come, as far as `foresee` knows them.
+    ahead: VecDeque<Shapable>,
+    /// The first of them, shaped.
+    shaped: VecDeque<(Shapable, Vec<Shaped>)>,
 }
 
 impl Layout {
     pub fn new() -> Result<Layout> {
-        Ok(Layout {
-            fonts: font_system()?,
-            pages: Vec::new(),
-            anchors: HashMap::new(),
-            chapters: Vec::new(),
-            lines: Vec::new(),
-            y: MARGIN,
-            pending: Vec::new(),
-            active_images: HashSet::new(),
-        })
+        Ok(Layout { fonts: vec![font_system()?], y: MARGIN, ..Layout::default() })
+    }
+
+    /// Notes the paragraphs of `doc`, which `document` lays out later, so all
+    /// cores can shape them. Documents come in the order of their layout.
+    pub fn foresee(&mut self, pkg: &mut Package, name: &str, doc: &Node, resources: &HashMap<String, String>) {
+        let mut scout = Layout { scouting: true, ahead: std::mem::take(&mut self.ahead), ..Layout::default() };
+        // A broken document fails again, and reports, in `document`. Past
+        // `MAX_AHEAD`, `lines_of` shapes the rest one by one.
+        let _ = scout.document(pkg, name, doc, resources);
+        self.ahead = scout.ahead;
+    }
+
+    /// Shapes the next `AHEAD_BYTES` of the paragraphs to come on all cores.
+    fn shape_ahead(&mut self) -> Result<()> {
+        let (mut batch, mut bytes) = (Vec::new(), 0);
+        while bytes < AHEAD_BYTES
+            && let Some(p) = self.ahead.pop_front()
+        {
+            bytes += p.text.len();
+            batch.push(p);
+        }
+        let shapers = thread::available_parallelism().map_or(1, usize::from).min(MAX_SHAPERS).min(batch.len());
+        while self.fonts.len() < shapers {
+            self.fonts.push(font_system()?);
+        }
+        let next = AtomicUsize::new(0);
+        let shape_some = &|fonts: &mut FontSystem| {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = batch.get(i) else { return done };
+                done.push((i, shape_paragraph(fonts, p)));
+            }
+        };
+        let mut lines: Vec<_> = thread::scope(|scope| {
+            let (own, others) = self.fonts.split_first_mut().expect("a layout holds fonts");
+            // This thread shapes whatever threads the system refuses would have.
+            let spawn = |fonts| thread::Builder::new().spawn_scoped(scope, move || shape_some(fonts)).ok();
+            let threads: Vec<_> = others.iter_mut().take(shapers - 1).filter_map(spawn).collect();
+            let mut lines = shape_some(own);
+            lines.extend(threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
+            lines
+        });
+        lines.sort_unstable_by_key(|&(i, _)| i);
+        self.shaped = batch.into_iter().zip(lines.into_iter().map(|(_, lines)| lines)).collect();
+        Ok(())
+    }
+
+    /// The lines of paragraph `p`: shaped ahead when it is the one foreseen,
+    /// else shaped now.
+    fn lines_of(&mut self, p: &Shapable) -> Result<Vec<Shaped>> {
+        if self.shaped.is_empty() && !self.ahead.is_empty() {
+            self.shape_ahead()?;
+        }
+        match self.shaped.pop_front() {
+            Some((foreseen, lines)) if foreseen == *p => Ok(lines),
+            _ => {
+                self.shaped.clear();
+                self.ahead.clear();
+                Ok(shape_paragraph(&mut self.fonts[0], p))
+            }
+        }
     }
 
     /// Records the page an internal link key leads to.
@@ -410,6 +528,9 @@ impl Layout {
     /// Adds the picture `name` on a page of its own; an SVG wrapper adds the
     /// pictures it shows. Pictures are read only when their page shows.
     pub fn add_image(&mut self, pkg: &mut Package, name: &str, resources: &HashMap<String, String>) -> Result<()> {
+        if self.scouting {
+            return Ok(());
+        }
         let media = resources.get(name).ok_or_else(|| invalid(format!("EPUB image is not in manifest: {name}")))?;
         if media == "image/svg+xml" {
             if self.active_images.contains(name) || self.active_images.len() >= MAX_DEPTH {
@@ -518,25 +639,6 @@ impl Layout {
         self.paragraph(p, heading)
     }
 
-    /// Shapes `text` in the bundled family, with fallback fonts for what it
-    /// lacks, and wraps it at `width` pixels. Each emphasis styles its runs;
-    /// `bold` makes all of the text bold.
-    fn shape(&mut self, text: &str, emphasis: &[Emphasis], bold: bool, size: f32, width: f32) -> Vec<LayoutLine> {
-        let attrs = |italic: bool, bold: bool| {
-            let style = if italic { Style::Italic } else { Style::Normal };
-            Attrs::new().family(Family::Name(BUNDLED_FAMILY)).weight(if bold { Weight::BOLD } else { Weight::NORMAL }).style(style)
-        };
-        let mut list = AttrsList::new(&attrs(false, bold));
-        let bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
-        let byte = |rune: usize| bytes.get(rune).copied().unwrap_or(text.len());
-        for (i, e) in emphasis.iter().enumerate() {
-            let end = emphasis.get(i + 1).map_or(text.len(), |next| byte(next.start));
-            list.add_span(byte(e.start)..end, &attrs(e.italic, bold || e.bold));
-        }
-        let mut line = BufferLine::new(text, LineEnding::None, list, Shaping::Advanced);
-        line.layout(&mut self.fonts, size, Some(width), Wrap::WordOrGlyph, Ellipsize::None, None, 8, Hinting::Disabled).to_vec()
-    }
-
     /// Lays out one paragraph, line by line, onto as many pages as it needs.
     /// A heading's chapter points at the page of its first line.
     pub fn paragraph(&mut self, mut p: Paragraph, heading: bool) -> Result<()> {
@@ -546,18 +648,25 @@ impl Layout {
         if p.runes.is_empty() {
             return Ok(());
         }
-        let (size, leading) = if heading { (40.0, 8) } else { (32.0, 6) };
-        let text = p.string();
-        let runes = rune_indexes(&text);
-        let laid = self.shape(&text, &p.emphasis, heading, size, TEXT_WIDTH);
+        let shapable = Shapable { text: p.string(), emphasis: std::mem::take(&mut p.emphasis), heading };
+        if self.scouting {
+            if self.ahead.len() >= MAX_AHEAD {
+                return Err(Error::Limit("too many paragraphs to shape ahead".to_owned()));
+            }
+            self.ahead.push_back(shapable);
+            return Ok(());
+        }
+        let leading = if heading { 8 } else { 6 };
+        let laid = self.lines_of(&shapable)?;
         let (mut start, mut ruby) = (0, 0);
-        for (i, line) in laid.iter().enumerate() {
-            let done = i + 1 == laid.len();
-            let next = match laid.get(i + 1) {
-                Some(next) => first_rune(next, &runes).unwrap_or(start).max(start),
+        let mut laid = laid.into_iter().enumerate().peekable();
+        while let Some((i, line)) = laid.next() {
+            let done = laid.peek().is_none();
+            let next = match laid.peek() {
+                Some((_, next)) => next.first_rune.unwrap_or(start).max(start),
                 None => p.runes.len(),
             };
-            let (ascent, descent) = (line.max_ascent.ceil() as i32, line.max_descent.ceil() as i32);
+            let (ascent, descent) = (line.ascent, line.descent);
             // A reading belongs above the first line of its base, in a band
             // of its own, so readings of adjacent bases cannot overlap.
             let mut readings = Vec::new();
@@ -565,8 +674,8 @@ impl Layout {
             while let Some(r) = p.rubies.get(ruby).filter(|r| r.start < next) {
                 ruby += 1;
                 let (mut left, mut right) = (f32::MAX, f32::MIN);
-                for g in line.glyphs.iter().filter(|g| runes[g.start] < r.end && runes[g.end] > r.start) {
-                    (left, right) = (left.min(g.x), right.max(g.x + g.w));
+                for g in line.glyphs.iter().filter(|g| (g.index as usize) < r.end && (g.index + g.runes) as usize > r.start) {
+                    (left, right) = (left.min(g.left - MARGIN as f32), right.max(g.right - MARGIN as f32));
                 }
                 if right <= left {
                     return Err(invalid("EPUB ruby base has no visible width"));
@@ -612,7 +721,7 @@ impl Layout {
                 top: baseline - ascent,
                 bottom: baseline + descent,
                 end: false,
-                glyphs: freeze(&line.glyphs, &runes, 0.0, baseline),
+                glyphs: line.at(baseline),
                 links,
                 annotations,
             });
@@ -628,7 +737,7 @@ impl Layout {
     /// pixels wide from `left`. Returns the lines, with baselines from the
     /// band's top, and the band's height.
     fn annotation(&mut self, reading: &str, left: f32, width: f32, heading: bool) -> Result<(Vec<Reading>, i32)> {
-        let laid = self.shape(reading, &[], heading, 16.0, width);
+        let laid = shape(&mut self.fonts[0], reading, &[], heading, 16.0, width);
         let runes = rune_indexes(reading);
         let mut lines = Vec::new();
         let mut height = 0;
@@ -925,6 +1034,7 @@ impl Walker<'_> {
 pub(crate) fn layout_body(file: &str, pkg: &mut Package, body: Node, resources: &HashMap<String, String>) -> Result<Layout> {
     let mut layout = Layout::new()?;
     let html = Node { children: vec![body], ..Node::element(XHTML, "html") };
+    layout.foresee(pkg, "", &html, resources);
     layout.document(pkg, "", &html, resources).map_err(|e| invalid(format!("{file}: {e}")))?;
     layout.flush_page()?;
     layout.settle();
@@ -970,7 +1080,7 @@ mod tests {
     fn installed_fonts_cover_other_scripts() {
         for text in ["手ひらがな「漢字」、。", "q\u{301}", "مرحبا بالعالم", "abc אבג 123"] {
             let mut l = Layout::new().unwrap();
-            if l.shape(text, &[], false, 32.0, TEXT_WIDTH).iter().flat_map(|line| &line.glyphs).any(|g| g.glyph_id == 0) {
+            if shape(&mut l.fonts[0], text, &[], false, 32.0, TEXT_WIDTH).iter().flat_map(|line| &line.glyphs).any(|g| g.glyph_id == 0) {
                 eprintln!("skipped {text:?}: no installed font covers it");
                 continue;
             }
@@ -989,6 +1099,56 @@ mod tests {
     }
 
     #[test]
+    fn text_shaped_ahead_lays_out_the_same_pages() {
+        let body: String = (0..400)
+            .map(|i| match i % 5 {
+                0 => format!("<h2 id=\"h{i}\">Chapter {i}</h2>"),
+                1 => format!("<p>One <b>bold <i>both</i></b> {} <a href=\"#h{}\">back</a></p>", "word ".repeat(i), i - 1),
+                2 => "<p><ruby>\u{591c}<rt>yo</rt></ruby> night</p>".to_owned(),
+                3 => format!("<ul><li>{}</li></ul><p> </p>", "item ".repeat(i % 90)),
+                _ => format!("<pre>a  b\n\n{}</pre>", "code ".repeat(300)),
+            })
+            .collect();
+        let page = |body: &str| xml::parse(format!("<html xmlns=\"{XHTML}\"><body>{body}</body></html>").as_bytes(), MAX_TOKENS).unwrap();
+        let (doc, other) = (page(&body), page("<p>Something else.</p>"));
+        // Nothing foreseen, all of it, and text that never comes.
+        let [plain, ahead, wrong] = [None, Some(&doc), Some(&other)].map(|foreseen| {
+            let (mut l, mut pkg, resources) = (Layout::new().unwrap(), Package::default(), HashMap::new());
+            if let Some(foreseen) = foreseen {
+                l.foresee(&mut pkg, "a", foreseen, &resources);
+                assert!(!l.ahead.is_empty());
+            }
+            l.document(&mut pkg, "a", &doc, &resources).unwrap();
+            l.flush_page().unwrap();
+            assert!(l.ahead.is_empty() && l.shaped.is_empty());
+            let anchors: std::collections::BTreeMap<_, _> = l.anchors.into_iter().collect();
+            format!("{:?} {:?} {anchors:?}", l.pages, l.chapters)
+        });
+        assert!(plain == ahead && plain == wrong, "shaping ahead changed the layout");
+    }
+
+    #[test]
+    fn looking_ahead_stops_at_its_cap() {
+        let source = format!("<html xmlns=\"{XHTML}\"><body><pre>a{}b</pre></body></html>", "\n".repeat(MAX_AHEAD + 100));
+        let doc = xml::parse(source.as_bytes(), MAX_TOKENS).unwrap();
+        let (mut l, mut pkg) = (Layout::new().unwrap(), Package::default());
+        l.foresee(&mut pkg, "a", &doc, &HashMap::new());
+        l.ahead.truncate(MAX_AHEAD / 2);
+        l.foresee(&mut pkg, "a", &doc, &HashMap::new());
+        assert_eq!(l.ahead.len(), MAX_AHEAD);
+        // The text past the cap still lays out.
+        l.ahead.drain(..MAX_AHEAD - 2);
+        l.document(
+            &mut pkg,
+            "a",
+            &xml::parse(format!("<html xmlns=\"{XHTML}\"><body><pre>\n\n\n\nend</pre></body></html>").as_bytes(), MAX_TOKENS).unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(l.lines.last().map(|line| line.text.as_str()), Some("end"));
+    }
+
+    #[test]
     fn the_page_cap_holds() {
         let mut l = Layout::new().unwrap();
         l.pages = (0..MAX_PAGES).map(|_| Page::Text(Vec::new())).collect();
@@ -1000,7 +1160,8 @@ mod tests {
         let mut l = Layout::new().unwrap();
         for text in ["one\u{a0}two three four", "a\u{200d}b c\u{200d}d e\u{200d}f", "ABC \u{202e}DEF\u{202c} GHI"] {
             let runes = rune_indexes(text);
-            let starts: Vec<usize> = l.shape(text, &[], false, 32.0, 150.0).iter().filter_map(|line| first_rune(line, &runes)).collect();
+            let starts: Vec<usize> =
+                shape(&mut l.fonts[0], text, &[], false, 32.0, 150.0).iter().filter_map(|line| first_rune(line, &runes)).collect();
             assert!(starts.windows(2).all(|w| w[0] < w[1]), "{text:?}: {starts:?}");
             if text.starts_with("one") {
                 assert!(starts.len() > 1 && starts[1] >= "one\u{a0}two".chars().count(), "broke at NBSP: {starts:?}");
@@ -1008,7 +1169,7 @@ mod tests {
             let chars: Vec<char> = text.chars().collect();
             assert!(starts.iter().all(|&s| s == 0 || chars[s - 1] != '\u{200d}' && chars[s] != '\u{200d}'), "split a joined cluster: {starts:?}");
         }
-        let lines = l.shape("ABC \u{202e}DEF\u{202c} GHI", &[], false, 32.0, TEXT_WIDTH);
+        let lines = shape(&mut l.fonts[0], "ABC \u{202e}DEF\u{202c} GHI", &[], false, 32.0, TEXT_WIDTH);
         assert!(lines[0].glyphs.iter().any(|g| g.level.is_rtl()), "the bidi override gave no RTL run");
     }
 
