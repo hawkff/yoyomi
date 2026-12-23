@@ -4,5 +4,5 @@
 mod ocr;
 mod search;
 
-pub use ocr::{ocr_lang, recognize, tesseract_available};
-pub use search::{Progress, Search, may_have_text, searchable};
+pub use ocr::tesseract_available;
+pub use search::{Progress, Search, may_have_text};

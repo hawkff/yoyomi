@@ -17,11 +17,13 @@ pub(crate) fn update(path: &Path, apply: impl FnOnce(&[u8]) -> Result<Vec<u8>>) 
 }
 
 fn update_then_sync(path: &Path, apply: impl FnOnce(&[u8]) -> Result<Vec<u8>>, sync: fn(&Path) -> io::Result<()>) -> Result<()> {
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(parent(path))?;
     let lock = owner_only().create(true).write(true).truncate(false).open(with_suffix(path, ".lock"))?;
     // Closing the file when it drops releases the lock.
     lock.lock()?;
+    // The rename replaces the file a symlink names, as dotfile managers
+    // leave, so the link and the file behind it stay one.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -40,8 +42,13 @@ fn update_then_sync(path: &Path, apply: impl FnOnce(&[u8]) -> Result<Vec<u8>>, s
     }
     written?;
     // The rename already committed the new file, so a failed sync must not report the save as failed.
-    let _ = sync(dir);
+    let _ = sync(parent(path));
     Ok(())
+}
+
+/// The directory that holds `file`.
+fn parent(file: &Path) -> &Path {
+    file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// Makes a rename in `dir` durable, so a power loss cannot bring back the old
@@ -218,6 +225,22 @@ mod tests {
         let path = dir.path().join("data.json");
         update_then_sync(&path, |_| Ok(b"new".to_vec()), |_| Err(io::Error::other("sync failed"))).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_keep_a_symlinked_file_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("dotfiles/data.json"), dir.path().join("config/data.json"));
+        for file in [&target, &link] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        update(&link, |data| if data == b"old" { Ok(b"new".to_vec()) } else { Err(Error::Format("not the linked file".into())) }).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link with a file");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!with_suffix(&target, ".lock").exists(), "the lock left the config directory");
     }
 
     #[cfg(unix)]

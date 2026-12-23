@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use yoyomi_core::{Book, Cancel, Error, Jobs, PageKind, Priority, Result};
 
-use crate::ocr::{kill_running, recognize_in, tesseract_available};
+use crate::ocr::{kill_running, recognize, tesseract_available};
 
 /// Text pages one step reads before it hands the worker back.
 const BATCH: usize = 64;
@@ -18,8 +18,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `text` folded to lower case with its words joined by single spaces, so a
 /// phrase also matches across the line breaks of a text layer or OCR output.
-pub fn searchable(text: &str) -> String {
-    text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+/// Lowercase Greek has a final sigma, so ς folds to σ: a term that stops
+/// inside a word, as ΟΔΥΣ in ΟΔΥΣΣΕΥΣ does, ends in ς.
+fn searchable(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `book` can have text without OCR: text pages, or rendered pages,
@@ -247,7 +249,7 @@ impl Run {
         if !tesseract_available() {
             return Err(Error::unsupported("OCR needs tesseract on PATH"));
         }
-        let text = recognize_in(&*book.page(page, &self.cancel)?, &self.cancel, &self.tesseract)?;
+        let text = recognize(&*book.page(page, &self.cancel)?, &self.cancel, &self.tesseract)?;
         self.shared.ocr.lock().unwrap_or_else(PoisonError::into_inner).insert(page, text.clone());
         Ok(text)
     }
@@ -338,6 +340,7 @@ mod tests {
     fn searchable_folds_case_and_joins_whitespace() {
         assert_eq!(searchable("  HELLO\n\t Reader  "), "hello reader");
         assert_eq!(searchable(""), "");
+        assert!(searchable("ΟΔΥΣΣΕΥΣ").contains(&searchable("ΟΔΥΣ")), "a term ending in capital sigma inside a word");
     }
 
     #[test]

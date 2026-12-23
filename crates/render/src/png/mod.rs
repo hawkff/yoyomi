@@ -8,24 +8,30 @@ use yoyomi_core::{Result, RgbaImage};
 /// Appends `image` to `out` as PNG: RGB when every pixel is opaque, RGBA
 /// otherwise.
 pub(crate) fn encode(image: &RgbaImage, out: &mut Vec<u8>) -> Result<()> {
-    let opaque = image.pixels().all(|pixel| pixel[3] == 255);
+    let rgb = opaque_rgb(image);
     let mut encoder = Encoder::new(out, image.width(), image.height());
-    encoder.set_color(if opaque { ColorType::Rgb } else { ColorType::Rgba });
+    encoder.set_color(if rgb.is_some() { ColorType::Rgb } else { ColorType::Rgba });
     encoder.set_depth(BitDepth::Eight);
     encoder.set_compression(Compression::Fast);
     // The Up filter on every row: trying all five per row doubles the
     // encoding time of a frame for a few percent of size.
     encoder.set_filter(Filter::Up);
     let mut writer = encoder.write_header().map_err(io::Error::other)?;
-    let written = if opaque {
-        let rgb: Vec<u8> = image.pixels().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
-        writer.write_image_data(&rgb)
-    } else {
-        writer.write_image_data(image.as_raw())
-    };
-    written.map_err(io::Error::other)?;
+    writer.write_image_data(rgb.as_deref().unwrap_or(image.as_raw())).map_err(io::Error::other)?;
     writer.finish().map_err(io::Error::other)?;
     Ok(())
+}
+
+/// The RGB bytes of `image` when every pixel is opaque.
+pub(crate) fn opaque_rgb(image: &RgbaImage) -> Option<Vec<u8>> {
+    let mut rgb = Vec::with_capacity(image.as_raw().len() / 4 * 3);
+    for &[r, g, b, a] in image.as_raw().as_chunks::<4>().0 {
+        if a != 255 {
+            return None;
+        }
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    Some(rgb)
 }
 
 #[cfg(test)]
