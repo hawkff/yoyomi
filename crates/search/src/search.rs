@@ -18,8 +18,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `text` folded to lower case with its words joined by single spaces, so a
 /// phrase also matches across the line breaks of a text layer or OCR output.
+/// Lowercase Greek has a final sigma, so ς folds to σ: a term that stops
+/// inside a word, as ΟΔΥΣ in ΟΔΥΣΣΕΥΣ does, ends in ς.
 fn searchable(text: &str) -> String {
-    text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    text.to_lowercase().replace('ς', "σ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `book` can have text without OCR: text pages, or rendered pages,
@@ -338,6 +340,7 @@ mod tests {
     fn searchable_folds_case_and_joins_whitespace() {
         assert_eq!(searchable("  HELLO\n\t Reader  "), "hello reader");
         assert_eq!(searchable(""), "");
+        assert!(searchable("ΟΔΥΣΣΕΥΣ").contains(&searchable("ΟΔΥΣ")), "a term ending in capital sigma inside a word");
     }
 
     #[test]
