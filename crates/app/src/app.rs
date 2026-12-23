@@ -611,16 +611,6 @@ impl App {
         if self.webtoon { self.image_box(i) } else { self.body_box(i) }
     }
 
-    fn grid(&self, i: usize) -> Grid {
-        let image = self.image_box(i);
-        Grid::new(image.cols, image.rows)
-    }
-
-    /// Asks the view in use for the active pane's current state.
-    fn show(&mut self) {
-        self.show_pane(self.active);
-    }
-
     fn show_all(&mut self) {
         for i in 0..self.pane_count() {
             self.show_pane(i);
@@ -661,7 +651,8 @@ impl App {
     fn strip_request(&self, i: usize) -> StripRequest {
         let pane = &self.panes[i];
         let fill = self.theater.then_some(self.settings.theater_width);
-        StripRequest { grid: self.grid(i), quarter_turns: pane.quarter_turns, invert: pane.invert, fill }
+        let image = self.image_box(i);
+        StripRequest { grid: Grid::new(image.cols, image.rows), quarter_turns: pane.quarter_turns, invert: pane.invert, fill }
     }
 
     /// Shows the strip of the active pane, the only one in webtoon mode.
@@ -831,21 +822,11 @@ impl App {
             "Q" => self.quit = Some(Quit::Save),
             "?" => self.help = true,
             "esc" => self.count.clear(),
-            "j" => {
-                let n = self.take_count(1);
-                self.turn(active, n as isize, 1.0);
-            }
-            "k" => {
-                let n = self.take_count(1);
-                self.turn(active, -(n as isize), 1.0);
-            }
-            "J" => {
-                let n = self.take_count(1);
-                self.turn(active, n as isize, 0.5);
-            }
-            "K" => {
-                let n = self.take_count(1);
-                self.turn(active, -(n as isize), 0.5);
+            "j" | "k" | "J" | "K" => {
+                // A count past `isize::MAX` turns as far as the largest one.
+                let n = isize::try_from(self.take_count(1)).unwrap_or(isize::MAX);
+                let fraction = if matches!(key, "j" | "k") { 1.0 } else { 0.5 };
+                self.turn(active, if matches!(key, "j" | "J") { n } else { -n }, fraction);
             }
             "g" => {
                 let n = self.take_count(1);
@@ -871,7 +852,7 @@ impl App {
                     return;
                 }
                 self.spread = !self.spread;
-                self.show();
+                self.show_pane(active);
             }
             "t" => self.toggle_strip(false),
             "T" => self.toggle_strip(true),
@@ -894,12 +875,17 @@ impl App {
                 let (mode, leave) = self.strip_mode();
                 self.status = format!("split is unavailable in {mode} mode ({leave} to leave)");
             }
-            "v" => self.toggle_split(),
-            "O" => {
+            // Unsplitting keeps the active pane.
+            "v" if self.split => self.close_pane(1 - active),
+            // Splitting picks a book for the right pane, which `v` makes active.
+            "v" | "O" => {
                 if !self.split {
                     self.cancel_searches();
                     self.split = true;
                     self.relayout();
+                }
+                if key == "v" {
+                    self.active = 1;
                 }
                 self.pick(1);
             }
@@ -958,7 +944,7 @@ impl App {
             {
                 reader.strip.clear();
             }
-            self.show();
+            self.show_pane(active);
         }
     }
 
@@ -973,9 +959,7 @@ impl App {
             return;
         }
         self.settings.theater_width = next;
-        if let Some(place) = self.panes[self.active].reader.as_ref().map(|reader| kept_place(&reader.strip)) {
-            self.show_strip_again(place);
-        }
+        self.show_pane(self.active);
     }
 
     /// Where the renderer slides, drops the pager's frames, which page mode
@@ -1005,7 +989,7 @@ impl App {
         let pane = &mut self.panes[self.active];
         if pane.reader.is_some() {
             change(pane);
-            self.show();
+            self.show_pane(self.active);
         }
     }
 
@@ -1022,14 +1006,14 @@ impl App {
         }
         let last = reader.book.len().saturating_sub(1) as isize;
         let page = pane.page as isize;
-        let mut delta = delta;
         let step = if spread { 2 } else { 1 };
+        let mut target = page.saturating_add(delta.saturating_mul(step));
         // Past the end, a spread keeps its pairing: it stops on the last
         // spread, not on a lone last page.
-        if spread && page + delta * step > last {
-            delta = (last - page) / step;
+        if spread && target > last {
+            target = page + (last - page) / step * step;
         }
-        self.go_to(i, (page + delta * step).max(0) as usize);
+        self.go_to(i, target.max(0) as usize);
     }
 
     fn go_to(&mut self, i: usize, page: usize) {
@@ -1073,7 +1057,13 @@ impl App {
             self.status = "this terminal moves the page in jumps".to_owned();
             return;
         }
-        self.settings.glide_ms = self.settings.glide_ms.saturating_add_signed(step).min(Settings::MAX_GLIDE_MS);
+        self.set_glide(self.settings.glide_ms.saturating_add_signed(step));
+    }
+
+    /// Makes every strip glide for `ms` milliseconds, at most
+    /// `Settings::MAX_GLIDE_MS`, and keeps the time for the settings.
+    fn set_glide(&mut self, ms: u16) {
+        self.settings.glide_ms = ms.min(Settings::MAX_GLIDE_MS);
         let glide = self.glide();
         for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
             reader.strip.set_glide(glide);
@@ -1112,7 +1102,7 @@ impl App {
                 "down" => pane.text_top = (pane.text_top + step).min(total.saturating_sub(rows)),
                 _ => return,
             }
-            self.show();
+            self.show_pane(i);
             return;
         }
         if self.panes[i].zoom <= 1.001 {
@@ -1283,12 +1273,20 @@ impl App {
     fn native_state(&self) -> Option<(Arc<PageCache>, yoyomi_native::State)> {
         let pane = &self.panes[self.active];
         let reader = pane.reader.as_ref()?;
-        let at = if self.webtoon { reader.strip.position() } else { StripPosition { page: pane.page, offset: 0.0 } };
-        let (quarter_turns, zoom, center, invert) = (pane.quarter_turns, pane.zoom, pane.center, pane.invert);
-        let (webtoon, theater, spread) = (self.webtoon, self.theater, self.spread && !self.split);
-        let (glide_ms, theater_width) = (self.settings.glide_ms, self.settings.theater_width);
-        let (page, offset) = (at.page, at.offset);
-        let state = yoyomi_native::State { page, offset, webtoon, theater, quarter_turns, zoom, center, spread, invert, glide_ms, theater_width };
+        let StripPosition { page, offset } = if self.webtoon { reader.strip.position() } else { StripPosition { page: pane.page, offset: 0.0 } };
+        let state = yoyomi_native::State {
+            page,
+            offset,
+            webtoon: self.webtoon,
+            theater: self.theater,
+            quarter_turns: pane.quarter_turns,
+            zoom: pane.zoom,
+            center: pane.center,
+            spread: self.spread && !self.split,
+            invert: pane.invert,
+            glide_ms: self.settings.glide_ms,
+            theater_width: self.settings.theater_width,
+        };
         Some((reader.book.clone(), state))
     }
 
@@ -1312,12 +1310,8 @@ impl App {
             }
         };
         let state = outcome.state;
-        self.settings.glide_ms = state.glide_ms.min(Settings::MAX_GLIDE_MS);
         self.settings.theater_width = state.theater_width.clamp(Settings::MIN_THEATER_WIDTH, 100);
-        let glide = self.glide();
-        for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
-            reader.strip.set_glide(glide);
-        }
+        self.set_glide(state.glide_ms);
         match outcome.action {
             yoyomi_native::Action::Return => self.native_return(state),
             yoyomi_native::Action::Save => {
@@ -1442,29 +1436,6 @@ impl App {
     }
 
     // ---- panes, the picker and the menus ---------------------------------------
-
-    /// `v`: unsplitting keeps the active pane; splitting moves to the right
-    /// pane and picks a book for it when empty.
-    fn toggle_split(&mut self) {
-        self.cancel_searches();
-        if self.split {
-            if self.active == 1 {
-                self.panes[0] = mem::take(&mut self.panes[1]);
-            } else {
-                self.panes[1] = Pane::default();
-            }
-            self.split = false;
-            self.active = 0;
-        } else {
-            self.split = true;
-            self.active = 1;
-            if self.panes[1].reader.is_none() {
-                self.pick(1);
-            }
-        }
-        self.serve_books();
-        self.relayout();
-    }
 
     /// `x`: closes the book in pane `i`; a split becomes one pane.
     fn close_pane(&mut self, i: usize) {
@@ -1754,10 +1725,8 @@ impl App {
         if let (Some(Quit::Save), Some((position, key))) = (self.quit, native) {
             self.positions.set(&key, position);
         }
-        let result = match self.quit {
-            Some(Quit::Save) => self.positions.save().err().map(|error| format!("save progress: {error}")),
-            _ => self.positions.save().err().map(|error| format!("clear progress: {error}")),
-        };
+        let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
+        let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));
         drop(readers);
         self.jobs.shutdown();
         result.or(settings)
@@ -1784,13 +1753,13 @@ fn pdf_in_head(path: &Path) -> bool {
     fs::File::open(path).and_then(|file| file.take(1024).read_to_end(&mut head)).is_ok() && head.windows(5).any(|window| window == b"%PDF-")
 }
 
-/// Rows one scroll moves: `fraction` of the viewport, at least one row.
 /// What a strip keeps when it shows again: its position, the rows of
 /// scrolling still to run and the fraction of a row kept for the next scroll.
 fn kept_place(strip: &Strip) -> (StripPosition, f64, f64) {
     (strip.position(), strip.pending(), strip.carry())
 }
 
+/// Rows one scroll moves: `fraction` of the viewport, at least one row.
 fn scroll_distance(viewport_rows: u16, fraction: f64) -> f64 {
     (f64::from(viewport_rows) * fraction).max(1.0)
 }
@@ -1803,13 +1772,11 @@ pub(crate) mod tests {
     use crossbeam_channel::{Receiver, at, never, select, unbounded};
     use crossterm::event::{KeyEvent, MouseEvent};
     use ratatui::backend::CrosstermBackend;
-    use ratatui::layout::Rect;
-    use ratatui::{TerminalOptions, Viewport};
     use yoyomi_core::{At, Error, ImageIds, PageKind, Pixels, Result, RgbaImage, Scene};
     use yoyomi_render::{HalfBlock, Kitty, Sixel};
 
     use super::*;
-    use crate::draw::tests::Recorder;
+    use crate::draw::tests::{Recorder, recording};
     use crate::draw::write_frame;
 
     /// A book of `len` small pages.
@@ -1840,11 +1807,17 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn app_with(renderer: Arc<dyn Renderer>, cols: u16, rows: u16) -> (App, Receiver<Event>) {
+    /// A reader on `renderer` with `resident` for a screen of `size` cells,
+    /// the receiver of its events and the receiver of its view jobs.
+    pub(crate) fn app_on(renderer: Arc<dyn Renderer>, resident: Arc<Resident>, size: (u16, u16)) -> (App, Receiver<Event>, Receiver<ViewEvent>) {
         let (events, received) = unbounded();
-        let (view_events, _) = unbounded();
-        let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), false));
-        let app = App::new(renderer, Terminal::default(), resident, Positions::load_from(None), events, view_events, (cols, rows));
+        let (view_events, view_received) = unbounded();
+        let app = App::new(renderer, Terminal::default(), resident, Positions::load_from(None), events, view_events, size);
+        (app, received, view_received)
+    }
+
+    pub(crate) fn app_with(renderer: Arc<dyn Renderer>, cols: u16, rows: u16) -> (App, Receiver<Event>) {
+        let (app, received, _) = app_on(renderer, Arc::new(Resident::new(ImageIds::with_base(0x100), false)), (cols, rows));
         (app, received)
     }
 
@@ -1856,6 +1829,33 @@ pub(crate) mod tests {
 
     pub(crate) fn fake(len: usize, path: &str) -> Arc<dyn Book> {
         Arc::new(FakeBook { len, path: path.into() })
+    }
+
+    /// A book of `len` text pages, each one paragraph of `text`.
+    struct TextPages {
+        len: usize,
+        text: String,
+    }
+
+    impl Book for TextPages {
+        fn path(&self) -> &Path {
+            Path::new("/books/text.epub")
+        }
+        fn title(&self) -> &str {
+            "Text"
+        }
+        fn len(&self) -> usize {
+            self.len
+        }
+        fn kind(&self, _page: usize) -> PageKind {
+            PageKind::Text
+        }
+        fn page(&self, _page: usize, _cancel: &Cancel) -> Result<Pixels> {
+            Ok(Arc::new(RgbaImage::new(40, 60)))
+        }
+        fn page_text(&self, _page: usize) -> Option<Vec<String>> {
+            Some(vec![self.text.clone()])
+        }
     }
 
     /// An 80 x 24 half-block reader with a book of `len` pages open.
@@ -1892,16 +1892,20 @@ pub(crate) mod tests {
         assert_eq!(app.panes[0].page, 0, "turns stop at the first page");
         keys(&mut app, "3g");
         assert_eq!(app.panes[0].page, 2);
+        keys(&mut app, "12");
+        assert!(app.status_left().ends_with("  ·  12"));
+        press_code(&mut app, KeyCode::Esc);
+        keys(&mut app, "j");
+        assert_eq!(app.panes[0].page, 3, "esc clears a count");
     }
 
     #[test]
-    fn esc_clears_a_count() {
-        let mut app = reader(50);
-        keys(&mut app, "12");
-        assert!(app.status_left().ends_with("  ·  12"));
-        app.on_event(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))));
-        keys(&mut app, "j");
-        assert_eq!(app.panes[0].page, 1);
+    fn counts_past_isize_max_turn_to_an_end() {
+        let mut app = reader(5);
+        for (pressed, want) in [("3g18446744073709551615j", 4), ("3g9223372036854775808k", 0), ("3gs9223372036854775807j", 4)] {
+            keys(&mut app, pressed);
+            assert_eq!(app.panes[0].page, want, "{pressed}");
+        }
     }
 
     #[test]
@@ -1936,29 +1940,9 @@ pub(crate) mod tests {
 
     #[test]
     fn arrows_scroll_plain_text_pages() {
-        struct Text;
-        impl Book for Text {
-            fn path(&self) -> &Path {
-                Path::new("/books/text.epub")
-            }
-            fn title(&self) -> &str {
-                "Text"
-            }
-            fn len(&self) -> usize {
-                2
-            }
-            fn kind(&self, _page: usize) -> PageKind {
-                PageKind::Text
-            }
-            fn page(&self, _page: usize, _cancel: &Cancel) -> Result<Pixels> {
-                Ok(Arc::new(RgbaImage::new(1, 1)))
-            }
-            fn page_text(&self, _page: usize) -> Option<Vec<String>> {
-                Some(vec!["word ".repeat(800).trim_end().to_owned()])
-            }
-        }
+        let text = || -> Arc<dyn Book> { Arc::new(TextPages { len: 2, text: "word ".repeat(800).trim_end().to_owned() }) };
         let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        deliver(&mut app, 0, "/books/text.epub", Ok(Arc::new(Text)));
+        deliver(&mut app, 0, "/books/text.epub", Ok(text()));
         // 800 words wrap to 58 rows of 72 columns, and the box shows 21.
         for (key, top) in [("down", 10), ("down", 20), ("left", 20), ("down", 30), ("down", 37), ("down", 37), ("up", 27)] {
             app.press(key);
@@ -1971,43 +1955,34 @@ pub(crate) mod tests {
 
         // In a split the arrows scroll the active pane's page only.
         app.split = true;
-        deliver(&mut app, 1, "/books/text.epub", Ok(Arc::new(Text)));
+        deliver(&mut app, 1, "/books/text.epub", Ok(text()));
         keys(&mut app, "w");
         app.press("down");
         assert_eq!((app.panes[0].text_top, app.panes[1].text_top), (0, 10));
     }
 
     #[test]
-    fn focus_mode_takes_the_chrome_rows() {
-        let mut app = reader(5);
-        assert_eq!(app.image_box(0), ImageBox { x: 1, y: 1, cols: 78, rows: 21 });
-        keys(&mut app, "z");
-        assert_eq!(app.image_box(0), ImageBox { x: 0, y: 0, cols: 80, rows: 24 });
-    }
-
-    #[test]
-    fn focus_mode_keeps_the_bottom_row_free_for_sixel() {
-        let (mut app, _) = app_with(Arc::new(Sixel::new(CellSize::FALLBACK, 256)), 80, 24);
-        keys(&mut app, "z");
-        assert_eq!(app.image_box(0), ImageBox { x: 0, y: 0, cols: 80, rows: 23 });
-    }
-
-    #[test]
     fn pages_center_in_the_body_and_fit_inside_its_margin() {
+        // The body, the grid pages fit, the margin, and the image box: the
+        // body less the margin.
         let place = |app: &App| {
             let request = app.page_request(0);
-            (app.scene_box(0), request.grid, request.margin)
+            (app.scene_box(0), request.grid, request.margin, app.image_box(0))
         };
         let mut app = reader(5);
-        assert_eq!(place(&app), (ImageBox { x: 0, y: 1, cols: 80, rows: 22 }, Grid::new(80, 22), Grid::new(2, 1)));
+        let image = ImageBox { x: 1, y: 1, cols: 78, rows: 21 };
+        assert_eq!(place(&app), (ImageBox { x: 0, y: 1, cols: 80, rows: 22 }, Grid::new(80, 22), Grid::new(2, 1), image));
+        // Focus mode takes the chrome rows.
         keys(&mut app, "z");
-        assert_eq!(place(&app), (ImageBox { x: 0, y: 0, cols: 80, rows: 24 }, Grid::new(80, 24), Grid::new(0, 0)));
+        let screen = ImageBox { x: 0, y: 0, cols: 80, rows: 24 };
+        assert_eq!(place(&app), (screen, Grid::new(80, 24), Grid::new(0, 0), screen));
         // Under sixel the bottom row stays free, unless the search line takes it.
         let (mut app, _) = app_with(Arc::new(Sixel::new(CellSize::FALLBACK, 256)), 81, 25);
         keys(&mut app, "z");
-        assert_eq!(place(&app), (ImageBox { x: 0, y: 0, cols: 81, rows: 25 }, Grid::new(81, 25), Grid::new(0, 1)));
+        let image = ImageBox { x: 0, y: 0, cols: 81, rows: 24 };
+        assert_eq!(place(&app), (ImageBox { x: 0, y: 0, cols: 81, rows: 25 }, Grid::new(81, 25), Grid::new(0, 1), image));
         app.search_line = Some(String::new());
-        assert_eq!(place(&app), (ImageBox { x: 0, y: 0, cols: 81, rows: 24 }, Grid::new(81, 24), Grid::new(0, 0)));
+        assert_eq!(place(&app), (image, Grid::new(81, 24), Grid::new(0, 0), image));
         // In a split, the right pane's body starts after the separator.
         let mut app = reader(5);
         app.split = true;
@@ -2048,13 +2023,18 @@ pub(crate) mod tests {
         assert_eq!((state.page, state.quarter_turns, state.zoom, state.webtoon), (2, 1, ZOOM_STEP, false));
     }
 
+    /// Closes the native window that `f` opened in the default state, with
+    /// `state` and `action` and without an error.
+    fn native_closes(app: &mut App, state: yoyomi_native::State, action: yoyomi_native::Action) -> Option<String> {
+        app.native_done(yoyomi_native::State::default(), Ok(yoyomi_native::Outcome { state, action, error: None }))
+    }
+
     #[test]
     fn the_native_window_returns_its_state_to_the_active_pane() {
         let mut app = reader(10);
         app.panes[0].text_top = 5;
         let state = yoyomi_native::State { page: 7, quarter_turns: 2, invert: true, spread: true, ..yoyomi_native::State::default() };
-        let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Return, error: None };
-        assert_eq!(app.native_done(yoyomi_native::State::default(), Ok(outcome)), None);
+        assert_eq!(native_closes(&mut app, state, yoyomi_native::Action::Return), None);
         let pane = &app.panes[0];
         assert_eq!((pane.page, pane.quarter_turns, pane.invert, app.spread, app.quit), (7, 2, true, true, None));
         assert_eq!(pane.text_top, 0, "another page shows from its top");
@@ -2095,9 +2075,7 @@ pub(crate) mod tests {
         app.split = false;
 
         for (webtoon, saved) in [(true, true), (false, false)] {
-            let state = yoyomi_native::State { webtoon, ..theater.clone() };
-            let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Save, error: None };
-            app.native_done(yoyomi_native::State::default(), Ok(outcome));
+            native_closes(&mut app, yoyomi_native::State { webtoon, ..theater.clone() }, yoyomi_native::Action::Save);
             assert_eq!(app.native_save.take().map(|position| (position.webtoon, position.theater)), Some((webtoon, saved)));
         }
     }
@@ -2110,8 +2088,7 @@ pub(crate) mod tests {
         assert_eq!(state.glide_ms, 120);
 
         let state = yoyomi_native::State { webtoon: true, glide_ms: 0, ..yoyomi_native::State::default() };
-        let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Return, error: None };
-        app.native_done(yoyomi_native::State::default(), Ok(outcome));
+        native_closes(&mut app, state, yoyomi_native::Action::Return);
         assert_eq!(app.settings.glide_ms, 0);
         run_views(&mut app, &views, |app| app.shown(0).is_some() && app.deadline().is_none());
         let strip = &mut app.panes[0].reader.as_mut().expect("an open book").strip;
@@ -2121,8 +2098,7 @@ pub(crate) mod tests {
 
         // Closing with q or Q keeps it for the settings, at most the longest.
         for (action, glide_ms, kept) in [(yoyomi_native::Action::Clear, 440, 440), (yoyomi_native::Action::Save, 900, Settings::MAX_GLIDE_MS)] {
-            let state = yoyomi_native::State { glide_ms, ..yoyomi_native::State::default() };
-            app.native_done(yoyomi_native::State::default(), Ok(yoyomi_native::Outcome { state, action, error: None }));
+            native_closes(&mut app, yoyomi_native::State { glide_ms, ..yoyomi_native::State::default() }, action);
             assert_eq!(app.settings.glide_ms, kept, "{action:?}");
         }
     }
@@ -2167,10 +2143,7 @@ pub(crate) mod tests {
 
     #[test]
     fn e_serves_both_panes_and_opens_the_active_one() {
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.split = true;
-        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
-        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
+        let mut app = split_reader();
         thread_local! {
             static URL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
         }
@@ -2202,19 +2175,16 @@ pub(crate) mod tests {
 
     #[test]
     fn quit_keys_choose_the_save_policy() {
-        let mut app = reader(5);
-        keys(&mut app, "q");
-        assert_eq!(app.quit, Some(Quit::Clear));
-        let mut app = reader(5);
-        keys(&mut app, "Q");
-        assert_eq!(app.quit, Some(Quit::Save));
-        let mut app = reader(5);
-        app.on_event(Event::Input(Input::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))));
-        assert_eq!(app.quit, Some(Quit::Clear));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for (key, quit) in [(KeyCode::Char('q').into(), Quit::Clear), (KeyCode::Char('Q').into(), Quit::Save), (ctrl_c, Quit::Clear)] {
+            let mut app = reader(5);
+            app.on_event(Event::Input(Input::Key(key)));
+            assert_eq!(app.quit, Some(quit), "{key:?}");
+        }
     }
 
     #[test]
-    fn help_closes_on_any_key() {
+    fn help_closes_or_turns_its_pages_on_any_key() {
         let mut app = reader(5);
         app.rows = 40;
         keys(&mut app, "?");
@@ -2222,27 +2192,14 @@ pub(crate) mod tests {
         keys(&mut app, "j");
         assert!(!app.help);
         assert_eq!(app.panes[0].page, 0, "the key that closes help does nothing else");
-    }
 
-    #[test]
-    fn help_longer_than_the_screen_turns_its_pages_on_any_key() {
-        let mut app = reader(5);
+        app.rows = 24;
         keys(&mut app, "?");
         keys(&mut app, "j");
         assert!(app.help && app.help_page == 1, "a 24-row screen shows the second page");
         keys(&mut app, "j");
         assert!(!app.help && app.help_page == 0, "the last page closes");
         assert_eq!(app.panes[0].page, 0, "the keys that page and close help do nothing else");
-    }
-
-    #[test]
-    fn the_wheel_turns_pages() {
-        let mut app = reader(5);
-        let wheel = |kind| Event::Input(Input::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE }));
-        app.on_event(wheel(MouseEventKind::ScrollDown));
-        app.on_event(wheel(MouseEventKind::ScrollDown));
-        app.on_event(wheel(MouseEventKind::ScrollUp));
-        assert_eq!(app.panes[0].page, 1);
     }
 
     #[test]
@@ -2265,12 +2222,14 @@ pub(crate) mod tests {
 
     #[test]
     fn titles_show_opening_and_errors() {
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
+        // The book opens on a job thread.
+        let (mut app, received) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
         app.open_in(0, Path::new("/nonexistent/missing.cbz"), None);
         assert_eq!(app.title(0), "opening missing.cbz …");
-        app.on_event(Event::Opened { request: app.requests, book: Err("open missing.cbz: not found".into()) });
+        app.on_event(received.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(app.panes[0].opening.is_none() && app.panes[0].reader.is_none());
         assert_eq!(app.title(0), "missing.cbz");
-        assert_eq!(app.body_errors(0), ["open missing.cbz: not found"]);
+        assert!(app.body_errors(0)[0].contains("missing.cbz"), "{:?}", app.body_errors(0));
 
         let mut app = reader(4);
         app.apply(shown(Vec::new(), vec!["page 1: corrupt".into()]));
@@ -2289,16 +2248,6 @@ pub(crate) mod tests {
         keys(&mut app, "j");
         assert!(app.shown(0).is_some(), "a turn keeps the old frame while the new one loads");
         assert!(app.title(0).ends_with(" …"));
-    }
-
-    #[test]
-    fn open_books_in_the_background() {
-        let (mut app, received) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.open_in(0, Path::new("/nonexistent/missing.cbz"), None);
-        let event = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        app.on_event(event);
-        assert!(app.panes[0].opening.is_none() && app.panes[0].reader.is_none());
-        assert!(app.body_errors(0)[0].contains("missing.cbz"));
     }
 
     #[test]
@@ -2321,11 +2270,7 @@ pub(crate) mod tests {
 
     /// An 80 x 24 reader of the fixture `name` on `renderer`, as `kitty_reader`.
     fn kitty_reader_on(renderer: Kitty, name: &str, tmux: bool) -> (App, Receiver<ViewEvent>) {
-        let (events, received) = unbounded();
-        let (view_events, view_received) = unbounded();
-        let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), tmux));
-        let renderer = Arc::new(renderer);
-        let mut app = App::new(renderer, Terminal::default(), resident, Positions::load_from(None), events, view_events, (80, 24));
+        let (mut app, received, view_received) = app_on(Arc::new(renderer), Arc::new(Resident::new(ImageIds::with_base(0x100), tmux)), (80, 24));
         app.open_books(&[fixture(name)]);
         app.on_event(received.recv_timeout(Duration::from_secs(20)).expect("the book opens"));
         (app, view_received)
@@ -2341,33 +2286,9 @@ pub(crate) mod tests {
 
     #[test]
     fn half_block_webtoon_refuses_text_pages_in_the_body() {
-        struct Words;
-        impl Book for Words {
-            fn path(&self) -> &Path {
-                Path::new("/books/words.epub")
-            }
-            fn title(&self) -> &str {
-                "Words"
-            }
-            fn len(&self) -> usize {
-                3
-            }
-            fn kind(&self, _page: usize) -> PageKind {
-                PageKind::Text
-            }
-            fn page(&self, _page: usize, _cancel: &Cancel) -> Result<Pixels> {
-                Ok(Arc::new(RgbaImage::new(40, 60)))
-            }
-            fn page_text(&self, _page: usize) -> Option<Vec<String>> {
-                Some(vec!["words".to_owned()])
-            }
-        }
-        let (events, _) = unbounded();
-        let (view_events, views) = unbounded();
         let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), false));
-        let renderer = Arc::new(HalfBlock::new(CellSize::FALLBACK));
-        let mut app = App::new(renderer, Terminal::default(), resident, Positions::load_from(None), events, view_events, (80, 24));
-        deliver(&mut app, 0, "/books/words.epub", Ok(Arc::new(Words)));
+        let (mut app, _, views) = app_on(Arc::new(HalfBlock::new(CellSize::FALLBACK)), resident, (80, 24));
+        deliver(&mut app, 0, "/books/text.epub", Ok(Arc::new(TextPages { len: 3, text: "words".to_owned() })));
         let refusal = "text pages in webtoon need pixel rendering";
         for key in ["t", "z"] {
             keys(&mut app, key);
@@ -2383,9 +2304,7 @@ pub(crate) mod tests {
     fn under_tmux_a_page_from_the_cache_goes_out_again() {
         for tmux in [true, false] {
             let (mut app, views) = kitty_reader("nested.cbz", tmux);
-            let options = TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)) };
-            let written = Recorder::default();
-            let mut terminal = ratatui::Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+            let (mut terminal, written) = recording(80, 24);
             let mut frame = |app: &mut App| {
                 let before = written.text().len();
                 write_frame(&mut terminal, app).unwrap();
@@ -2510,12 +2429,10 @@ pub(crate) mod tests {
 
     /// A `gated_reader` with an image budget of `budget` bytes.
     fn gated_reader_within(pages: &[usize], webtoon: bool, budget: u64) -> (App, Receiver<ViewEvent>, Arc<Gated>) {
-        let (events, _) = unbounded();
-        let (view_events, views) = unbounded();
         let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), false).with_budget(budget));
         let kitty = Kitty::new(CellSize::FALLBACK, false).with_slides(true);
         let renderer = Arc::new(Gated { kitty, gate: std::sync::Mutex::new(None), tops: std::sync::Mutex::new(Vec::new()) });
-        let mut app = App::new(renderer.clone(), Terminal::default(), resident, Positions::load_from(None), events, view_events, (80, 24));
+        let (mut app, _, views) = app_on(renderer.clone(), resident, (80, 24));
         (app.split, app.webtoon) = (pages.len() > 1, webtoon);
         for (i, &page) in pages.iter().enumerate() {
             let request = app.expect_open(i, Path::new("/books/tall.cbz"), Some(page));
@@ -2595,9 +2512,7 @@ pub(crate) mod tests {
 
     impl Screen {
         fn new() -> Self {
-            let options = TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)) };
-            let written = Recorder::default();
-            let terminal = ratatui::Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+            let (terminal, written) = recording(80, 24);
             let (shown, images, left) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
             Screen { terminal, written, shown, images, left, budget: Resident::BUDGET, newest: 0 }
         }
@@ -3083,10 +2998,7 @@ pub(crate) mod tests {
         assert!(app.theater && !app.spread && !app.split && app.pick_for.is_none() && app.panes[0].zoom == 1.0);
         assert_eq!(app.settings.glide_ms, Settings::GLIDE_MS);
 
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.split = true;
-        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
-        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
+        let mut app = split_reader();
         keys(&mut app, "T");
         assert!(app.status_left().ends_with("theater mode needs a single pane (v to unsplit)"));
         assert!(!app.webtoon && !app.theater);
@@ -3139,11 +3051,8 @@ pub(crate) mod tests {
     /// An 80 x 24 reader whose strip slides, on a book of 5 pages, and the
     /// receiver of its view jobs.
     fn sliding_reader() -> (App, Receiver<ViewEvent>) {
-        let (events, _) = unbounded();
-        let (view_events, views) = unbounded();
         let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), false));
-        let renderer = Arc::new(Sliding(HalfBlock::new(CellSize::FALLBACK)));
-        let mut app = App::new(renderer, Terminal::default(), resident, Positions::load_from(None), events, view_events, (80, 24));
+        let (mut app, _, views) = app_on(Arc::new(Sliding(HalfBlock::new(CellSize::FALLBACK))), resident, (80, 24));
         deliver(&mut app, 0, "/books/a.cbz", Ok(fake(5, "/books/a.cbz")));
         (app, views)
     }
@@ -3227,8 +3136,7 @@ pub(crate) mod tests {
         // The window's width comes back, within the bounds.
         for (theater_width, kept) in [(70, 70), (5, Settings::MIN_THEATER_WIDTH), (250, 100)] {
             let state = yoyomi_native::State { webtoon: true, theater: true, theater_width, ..yoyomi_native::State::default() };
-            let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Return, error: None };
-            app.native_done(yoyomi_native::State::default(), Ok(outcome));
+            native_closes(&mut app, state, yoyomi_native::Action::Return);
             assert_eq!((app.settings.theater_width, app.strip_request(0).fill), (kept, Some(kept)), "{theater_width}");
         }
         keys(&mut app, "[q");
@@ -3270,11 +3178,25 @@ pub(crate) mod tests {
         app.on_event(Event::Input(Input::Key(KeyEvent::from(code))));
     }
 
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Input(Input::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+    }
+
+    /// An 80 x 24 half-block split of `/books/a.cbz` and `/books/b.cbz`, of
+    /// 10 pages each.
+    fn split_reader() -> App {
+        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
+        app.split = true;
+        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
+        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
+        app
+    }
+
     fn book_of(app: &App, i: usize) -> Arc<PageCache> {
         app.panes[i].reader.as_ref().expect("the pane has a book").book.clone()
     }
 
-    fn fixture(name: &str) -> PathBuf {
+    pub(crate) fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
     }
 
@@ -3322,17 +3244,13 @@ pub(crate) mod tests {
 
     #[test]
     fn split_panes_turn_on_their_own() {
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.split = true;
-        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
-        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
+        let mut app = split_reader();
         assert_eq!((app.pane_columns(0), app.pane_columns(1)), ((0, 39), (40, 40)));
         assert_eq!(app.image_box(1), ImageBox { x: 41, y: 1, cols: 38, rows: 21 });
         keys(&mut app, "j");
         keys(&mut app, "w2j");
         assert_eq!((app.active, app.panes[0].page, app.panes[1].page), (1, 1, 2));
-        let wheel = Event::Input(Input::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 10, row: 5, modifiers: KeyModifiers::NONE }));
-        app.on_event(wheel);
+        app.on_event(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert_eq!((app.panes[0].page, app.panes[1].page), (2, 2), "the wheel turns the pane under the pointer");
         keys(&mut app, "s");
         assert!(app.status_left().ends_with("spread needs a single pane (v to unsplit)"));
@@ -3347,11 +3265,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_makes_the_pane_under_it_active() {
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.split = true;
-        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
-        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
-        let click = |kind, column| Event::Input(Input::Mouse(MouseEvent { kind, column, row: 0, modifiers: KeyModifiers::NONE }));
+        let mut app = split_reader();
         // Column 39 is the separator, which belongs to the left pane.
         for (kind, column, active) in [
             (MouseEventKind::Down(MouseButton::Left), 40, 1),
@@ -3360,7 +3274,7 @@ pub(crate) mod tests {
             (MouseEventKind::Down(MouseButton::Left), 39, 0),
             (MouseEventKind::Down(MouseButton::Left), 79, 1),
         ] {
-            app.on_event(click(kind, column));
+            app.on_event(mouse(kind, column, 0));
             assert_eq!(app.active, active, "{kind:?} at column {column}");
         }
         keys(&mut app, "j");
@@ -3368,24 +3282,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_mouse_does_nothing_while_the_search_line_is_open() {
+    fn the_wheel_turns_pages_unless_the_search_line_is_open() {
         let mut app = reader(5);
         app.search_line = Some(String::new());
         for kind in [MouseEventKind::ScrollDown, MouseEventKind::Down(MouseButton::Left)] {
-            app.on_event(Event::Input(Input::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE })));
+            app.on_event(mouse(kind, 0, 0));
         }
         assert_eq!(app.panes[0].page, 0);
         app.search_line = None;
-        app.on_event(Event::Input(Input::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 0, row: 0, modifiers: KeyModifiers::NONE })));
+        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+            app.on_event(mouse(kind, 0, 0));
+        }
         assert_eq!(app.panes[0].page, 1);
     }
 
     #[test]
     fn x_closes_a_pane_and_ends_the_split() {
-        let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
-        app.split = true;
-        deliver(&mut app, 0, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
-        deliver(&mut app, 1, "/books/b.cbz", Ok(fake(10, "/books/b.cbz")));
+        let mut app = split_reader();
         keys(&mut app, "x");
         assert!(!app.split && app.active == 0);
         assert_eq!(book_of(&app, 0).path(), Path::new("/books/b.cbz"));
