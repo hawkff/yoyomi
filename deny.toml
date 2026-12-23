@@ -7,7 +7,6 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [{ id = "RUSTSEC-2026-0192", reason = "ttf-parser comes in through cosmic-text's fontdb 0.23; drop this once cosmic-text moves to fontdb 0.24" }]
 
 [licenses]
 version = 2
