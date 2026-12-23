@@ -2,6 +2,7 @@
 //! saved as PNG.
 
 use std::fs::{self, File};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,21 +64,11 @@ fn sanitize(title: &str) -> String {
         return name.into_iter().collect();
     }
     // Long titles keep a checksum of the rest, so volumes of a series stay apart.
+    // shortcut: std's hasher may change between Rust releases, which only
+    // renames later screenshots; pin an algorithm if names must stay stable.
     let whole: String = name.iter().collect();
-    format!("{}-{:08x}", name[..50].iter().collect::<String>(), crc32(whole.as_bytes()))
-}
-
-/// The IEEE CRC-32 of `bytes`: the reflected polynomial `0xEDB88320`,
-/// started from all ones and inverted at the end.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
+    let checksum = BuildHasherDefault::<DefaultHasher>::default().hash_one(&whole) as u32;
+    format!("{}-{checksum:08x}", name[..50].iter().collect::<String>())
 }
 
 #[cfg(test)]
@@ -96,11 +87,6 @@ mod tests {
         // Four-byte letters, a five-digit page and a copy number still fit a 255-byte name.
         assert!(name(&"\u{10400}".repeat(60), 9999).len() + "-999.png".len() <= 255);
         assert_eq!(name("Fake", 2), "yoyomi-Fake-p003");
-    }
-
-    #[test]
-    fn the_checksum_is_crc32_ieee() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 
     #[test]
