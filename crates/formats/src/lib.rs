@@ -8,11 +8,16 @@ mod rendered;
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use yoyomi_core::{Book, Error, Result};
+use parking_lot::{Mutex, MutexGuard};
+use yoyomi_core::{Book, Cancel, Error, Result};
+use zip::ZipArchive;
+
+pub use rendered::tool::run as run_tool;
 
 /// A text book format, which the text crate reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +61,7 @@ const OLE2: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 /// junk.
 pub fn open(path: &Path) -> Result<Opened> {
     let path = std::path::absolute(path)?;
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let name = file_name(&path);
     let head = read_head(&path).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("open {name}: {e}"))))?;
     if head.starts_with(b"%PDF-") {
         return rendered::open(&path, rendered::Tool::Pdf).map(Opened::Book);
@@ -90,6 +95,45 @@ pub fn open(path: &Path) -> Result<Opened> {
 /// is no option to them.
 pub fn open_pdf(path: &Path) -> Result<Arc<dyn Book>> {
     rendered::open(&std::path::absolute(path)?, rendered::Tool::Pdf)
+}
+
+/// The file name of `path`, which errors name the book by.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// Junk entries of an archive: AppleDouble forks, hidden files and
+/// `__MACOSX` folders.
+pub fn is_hidden(name: &str) -> bool {
+    name.contains("__MACOSX/") || name.rsplit('/').next().is_some_and(|base| base.starts_with('.'))
+}
+
+/// The read buffer under a ZIP archive. On a share without a page cache
+/// every read that reaches the file is a network round trip, and the zip
+/// crate reads the central directory one field at a time. Through 1 MiB the
+/// directory of a large archive arrives in one or two round trips, and a
+/// page or picture in about one per MiB.
+const ZIP_BUFFER_BYTES: usize = 1 << 20;
+
+/// Reads the directory of the ZIP archive in `reader` through the buffer.
+pub fn zip_archive<R: Read + Seek>(reader: R) -> zip::result::ZipResult<ZipArchive<BufReader<R>>> {
+    ZipArchive::new(BufReader::with_capacity(ZIP_BUFFER_BYTES, reader))
+}
+
+/// How often a waiting request looks at its stop tokens, which have no way
+/// to wake it.
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// Locks `mutex`, which another request may hold for a while, unless one of
+/// `stops` fires first, so a cancelled request never waits out another
+/// request's decode or tool run.
+pub fn lock_or_cancel<'a, T>(mutex: &'a Mutex<T>, stops: &[&Cancel]) -> Result<MutexGuard<'a, T>> {
+    loop {
+        stops.iter().try_for_each(|stop| stop.check())?;
+        if let Some(guard) = mutex.try_lock_for(CANCEL_POLL) {
+            return Ok(guard);
+        }
+    }
 }
 
 /// The first KiB of a file, which is how far a PDF header may sit behind
@@ -126,6 +170,21 @@ mod tests {
     fn a_missing_file_names_itself() {
         let error = open(Path::new("/nonexistent/book.cbz")).unwrap_err();
         assert!(error.to_string().contains("book.cbz"), "{error}");
+    }
+
+    #[test]
+    fn a_cancelled_request_stops_waiting_for_a_lock() {
+        let mutex = Mutex::new(());
+        let held = mutex.lock();
+        let cancel = Cancel::new();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| lock_or_cancel(&mutex, &[&cancel]).map(|_| ()));
+            std::thread::sleep(CANCEL_POLL * 4);
+            cancel.cancel();
+            assert!(waiter.join().unwrap().unwrap_err().is_cancelled());
+        });
+        drop(held);
+        assert!(lock_or_cancel(&mutex, &[&Cancel::new()]).is_ok());
     }
 
     #[test]

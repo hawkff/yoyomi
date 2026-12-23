@@ -15,7 +15,8 @@ use parking_lot::{Condvar, Mutex};
 use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
 use yoyomi_core::{Cancel, Error, MAX_PAGE_BYTES, Result};
 
-use super::{CANCEL_POLL, Entry, lock_or_cancel};
+use super::Entry;
+use crate::{CANCEL_POLL, lock_or_cancel};
 
 pub(super) struct Rar {
     volumes: Arc<[rars::Archive]>,
@@ -87,7 +88,7 @@ impl Rar {
         if !self.sequential {
             return self.read_plain(index, cancel);
         }
-        let _request = lock_or_cancel(&self.requests, cancel)?;
+        let _request = lock_or_cancel(&self.requests, &[cancel])?;
         if self.closing.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -344,12 +345,8 @@ fn increment(s: &str, width: usize) -> Option<String> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::tests::assert_cancel_unblocks;
+    use super::super::tests::{assert_cancel_unblocks, fixture};
     use super::*;
-
-    fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
-    }
 
     fn open(name: &str) -> (Rar, Vec<Entry>) {
         Rar::open(&fixture(name)).unwrap().unwrap()

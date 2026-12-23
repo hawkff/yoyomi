@@ -10,8 +10,9 @@ use std::thread;
 use parking_lot::Mutex;
 use yoyomi_core::{Cancel, Error, Link, LinkSpan, Result, TextBox, TextLayer, TextLine};
 
+use super::Tool;
 use super::tool::run;
-use super::{Tool, lock};
+use crate::lock_or_cancel;
 
 /// How many page layers a book keeps.
 const MAX_LAYERS: usize = 64;
@@ -92,7 +93,7 @@ impl TextLayers {
 /// The layer in `slot`, or the one `extract` reads into it, and whether this
 /// call read it. Only cancellation fails.
 fn fill(slot: &Slot, stops: &[&Cancel], extract: impl FnOnce() -> Result<TextLayer>) -> Result<(Arc<TextLayer>, bool)> {
-    let mut layer = lock(slot, stops)?;
+    let mut layer = lock_or_cancel(slot, stops)?;
     if let Some(layer) = &*layer {
         return Ok((layer.clone(), false));
     }
@@ -360,31 +361,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use yoyomi_core::Book;
-
+    use super::super::tests::{have, open_book, tool};
     use super::*;
-    use crate::Opened;
-
-    fn have(tools: &[&str]) -> bool {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let missing = tools.iter().find(|tool| !std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
-        if let Some(tool) = missing {
-            eprintln!("skipped: {tool} is not installed");
-        }
-        missing.is_none()
-    }
-
-    fn open_book(path: &Path) -> Arc<dyn Book> {
-        match crate::open(path).unwrap() {
-            Opened::Book(book) => book,
-            Opened::Text(format) => panic!("{} opened as {format:?}", path.display()),
-        }
-    }
-
-    fn tool(program: &str, args: &[&str]) {
-        let out = Command::new(program).args(args).output().unwrap();
-        assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
-    }
 
     /// Two pages of Helvetica text with a web link over "visit example" and a
     /// page link over "next page". The cropped copy trims the first page's

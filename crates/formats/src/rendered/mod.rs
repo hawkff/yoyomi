@@ -3,18 +3,19 @@
 pub(crate) mod encoded;
 mod outline;
 mod text;
-mod tool;
+pub(crate) mod tool;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextLayer, decode};
 
 use self::encoded::EncodedPages;
 use self::text::TextLayers;
-use self::tool::{POLL, run};
+use self::tool::run;
+use crate::lock_or_cancel;
 
 /// The longest side of a drawn page, in pixels.
 const PAGE_SIDE: u32 = 2000;
@@ -97,7 +98,7 @@ impl RenderedBook {
     /// conversion, so a page converts only once.
     fn png(&self, page: usize, pixels: Option<&Pixels>, cancel: &Cancel) -> Result<Encoded> {
         self.check_page(page)?;
-        let mut pages = lock(&self.encoded_pages, &[cancel, &self.closed])?;
+        let mut pages = lock_or_cancel(&self.encoded_pages, &[cancel, &self.closed])?;
         if let Some(cached) = pages.get(page) {
             return Ok(cached);
         }
@@ -118,7 +119,7 @@ impl RenderedBook {
         if self.tool != Tool::Pdf {
             return Ok(None);
         }
-        let mut pages = lock(&self.search_pages, &[cancel, &self.closed])?;
+        let mut pages = lock_or_cancel(&self.search_pages, &[cancel, &self.closed])?;
         if pages.is_none() {
             pdftotext.args(["-q", "-enc", "UTF-8"]).arg(&self.path).arg("-");
             match run(&mut pdftotext, MAX_PAGE_BYTES, &[&self.closed]) {
@@ -191,7 +192,7 @@ impl Book for RenderedBook {
 
     fn page_size(&self, page: usize, cancel: &Cancel) -> Result<(u32, u32)> {
         self.check_page(page)?;
-        let mut cached = lock(&self.sizes, &[cancel, &self.closed])?;
+        let mut cached = lock_or_cancel(&self.sizes, &[cancel, &self.closed])?;
         let sizes = match cached.take() {
             Some(sizes) => sizes,
             None => self.read_page_sizes(cancel)?,
@@ -202,7 +203,7 @@ impl Book for RenderedBook {
     }
 
     fn chapters(&self, cancel: &Cancel) -> Result<Vec<Chapter>> {
-        let mut chapters = lock(&self.chapters, &[cancel, &self.closed])?;
+        let mut chapters = lock_or_cancel(&self.chapters, &[cancel, &self.closed])?;
         if let Some(chapters) = &*chapters {
             return chapters.clone();
         }
@@ -229,17 +230,6 @@ impl Book for RenderedBook {
 
     fn close(&self) {
         self.closed.cancel();
-    }
-}
-
-/// Locks `mutex`, which a running tool may hold for a while, unless one of
-/// `stops` fires first.
-fn lock<'a, T>(mutex: &'a Mutex<T>, stops: &[&Cancel]) -> Result<MutexGuard<'a, T>> {
-    loop {
-        stops.iter().try_for_each(|stop| stop.check())?;
-        if let Some(guard) = mutex.try_lock_for(POLL) {
-            return Ok(guard);
-        }
     }
 }
 
@@ -321,7 +311,7 @@ mod tests {
     use crate::Opened;
 
     /// Whether every tool is on PATH; says which one is missing otherwise.
-    fn have(tools: &[&str]) -> bool {
+    pub(super) fn have(tools: &[&str]) -> bool {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let missing = tools.iter().find(|tool| !std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
         if let Some(tool) = missing {
@@ -336,14 +326,14 @@ mod tests {
         path
     }
 
-    fn open_book(path: &Path) -> Arc<dyn Book> {
+    pub(super) fn open_book(path: &Path) -> Arc<dyn Book> {
         match crate::open(path).unwrap() {
             Opened::Book(book) => book,
             Opened::Text(format) => panic!("{} opened as {format:?}", path.display()),
         }
     }
 
-    fn tool(program: &str, args: &[&str]) {
+    pub(super) fn tool(program: &str, args: &[&str]) {
         let out = Command::new(program).args(args).output().unwrap();
         assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
     }
@@ -630,20 +620,5 @@ trailer<</Root 1 0 R>>
             assert_eq!(book.text_layer(1, &cancel).unwrap().unwrap().lines[0].text, "Second", "{script}");
         }
         assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 2, "each book ran the document once");
-    }
-
-    #[test]
-    fn a_cancelled_request_stops_waiting_for_a_lock() {
-        let mutex = Mutex::new(());
-        let held = mutex.lock();
-        let cancel = Cancel::new();
-        thread::scope(|scope| {
-            let waiter = scope.spawn(|| lock(&mutex, &[&cancel]).map(|_| ()));
-            thread::sleep(POLL * 4);
-            cancel.cancel();
-            assert!(waiter.join().unwrap().unwrap_err().is_cancelled());
-        });
-        drop(held);
-        assert!(lock(&mutex, &[&Cancel::new()]).is_ok());
     }
 }
