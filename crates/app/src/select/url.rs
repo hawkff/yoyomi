@@ -48,7 +48,7 @@ pub(crate) fn clean_url(raw: &str) -> String {
     let (rest, fragment) = raw.split_at(raw.find('#').unwrap_or(raw.len()));
     let Some((base, query)) = rest.split_once('?').filter(|(_, query)| !query.is_empty()) else { return raw.to_owned() };
     let kept: Vec<&str> = query.split('&').filter(|pair| !tracking(pair.split('=').next().unwrap_or_default())).collect();
-    if kept.is_empty() { format!("{base}{fragment}") } else { format!("{base}?{}{fragment}", kept.join("&")) }
+    if kept.iter().all(|pair| pair.is_empty()) { format!("{base}{fragment}") } else { format!("{base}?{}{fragment}", kept.join("&")) }
 }
 
 fn tracking(key: &str) -> bool {
@@ -90,6 +90,7 @@ mod tests {
     fn tracking_parameters_drop_out() {
         assert_eq!(clean_url("https://example.com/a?utm_source=pdf"), "https://example.com/a");
         assert_eq!(clean_url("https://example.com/a?id=7&utm_medium=x&fbclid=1&b=2#top"), "https://example.com/a?id=7&b=2#top");
+        assert_eq!(clean_url("https://example.com/a?&utm_source=x&#top"), "https://example.com/a#top", "stray separators leave no empty query");
         assert_eq!(clean_url("https://youtu.be/x?SI=abc&t=10"), "https://youtu.be/x?t=10", "keys compare without case");
         assert_eq!(clean_url("https://example.com/?%75tm_source=x&q=a+b"), "https://example.com/?q=a+b", "escaped keys");
         assert_eq!(clean_url("https://example.com/?%zz=1&gclid=2"), "https://example.com/?%zz=1");
