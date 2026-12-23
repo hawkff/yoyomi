@@ -499,8 +499,9 @@ pub fn turn(page: usize, delta: isize, spread: bool, len: usize) -> usize {
     let last = len.saturating_sub(1) as isize;
     let page = page as isize;
     let step = if spread { 2 } else { 1 };
-    let delta = if spread && page + delta * step > last { (last - page) / step } else { delta };
-    (page + delta * step).clamp(0, last) as usize
+    let target = page.saturating_add(delta.saturating_mul(step));
+    let target = if spread && target > last { page + (last - page) / step * step } else { target };
+    target.clamp(0, last) as usize
 }
 
 fn text_cols(max: Grid) -> usize {

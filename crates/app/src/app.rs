@@ -285,7 +285,7 @@ impl App {
             help: false,
             help_page: 0,
             menu: None,
-            picker: Picker::new(std::env::current_dir().unwrap_or_default()),
+            picker: Picker::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
             pick_for: None,
             count: String::new(),
             status: String::new(),
@@ -1004,16 +1004,8 @@ impl App {
             reader.strip.scroll(delta as f64 * rows);
             return;
         }
-        let last = reader.book.len().saturating_sub(1) as isize;
-        let page = pane.page as isize;
-        let step = if spread { 2 } else { 1 };
-        let mut target = page.saturating_add(delta.saturating_mul(step));
-        // Past the end, a spread keeps its pairing: it stops on the last
-        // spread, not on a lone last page.
-        if spread && target > last {
-            target = page + (last - page) / step * step;
-        }
-        self.go_to(i, target.max(0) as usize);
+        let page = yoyomi_view::turn(pane.page, delta, spread, reader.book.len());
+        self.go_to(i, page);
     }
 
     fn go_to(&mut self, i: usize, page: usize) {
@@ -1705,7 +1697,11 @@ impl App {
         self.web.close();
         let settings = self.settings.save().err().map(|error| format!("save settings: {error}"));
         let native = self.native_save.take().zip(self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone()));
-        let readers: Vec<(Reader, usize)> = self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page))).collect();
+        let mut readers: Vec<(Reader, usize)> = self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page))).collect();
+        // The active pane saves last, so its page wins when both show one book.
+        if self.active == 0 {
+            readers.reverse();
+        }
         if readers.is_empty() {
             return settings;
         }
@@ -2180,6 +2176,22 @@ pub(crate) mod tests {
             let mut app = reader(5);
             app.on_event(Event::Input(Input::Key(key)));
             assert_eq!(app.quit, Some(quit), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_active_pane_saves_a_book_open_in_both() {
+        for active in [0, 1] {
+            let (mut app, _) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
+            app.split = true;
+            for i in [0, 1] {
+                deliver(&mut app, i, "/books/a.cbz", Ok(fake(10, "/books/a.cbz")));
+                app.panes[i].page = 3 + i;
+            }
+            app.active = active;
+            keys(&mut app, "Q");
+            app.finish();
+            assert_eq!(app.positions.get(&BookKey::new(Path::new("/books/a.cbz"))).map(|at| at.page), Some(3 + active));
         }
     }
 

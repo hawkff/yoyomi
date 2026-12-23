@@ -207,6 +207,8 @@ impl Menu {
                 "esc" | "q" | "tab" | "F" => return Action::Close,
                 "j" | "down" => self.move_by(1, screen_rows),
                 "k" | "up" => self.move_by(-1, screen_rows),
+                "J" | "pgdown" => self.move_by(list_rows(screen_rows) as isize, screen_rows),
+                "K" | "pgup" => self.move_by(-(list_rows(screen_rows) as isize), screen_rows),
                 "g" => self.move_by(isize::MIN, screen_rows),
                 "G" => self.move_by(isize::MAX, screen_rows),
                 "/" => self.input = Input::Filter,
@@ -402,6 +404,17 @@ mod tests {
             name: name.into(),
             page,
             added: "2023-11-14T00:30:00+09:00".into(),
+        }
+    }
+
+    #[test]
+    fn menus_turn_a_screen_at_a_time() {
+        let marks: Vec<Mark> = (0..30).map(|page| mark("Akira", "", page)).collect();
+        let mut menu = Menu::bookmarks(&marks);
+        // Ten screen rows show seven items.
+        for (key, want) in [("J", 7), ("pgdown", 14), ("K", 7), ("pgup", 0), ("K", 0), ("G", 29), ("J", 29)] {
+            menu.key(key, 10);
+            assert_eq!(menu.cursor, want, "{key}");
         }
     }
 
