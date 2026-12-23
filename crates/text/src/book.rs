@@ -47,6 +47,7 @@ impl TextBook {
         zip: Option<ZipArchive<BufReader<File>>>,
         chapters: Result<Vec<Chapter>, String>,
     ) -> TextBook {
+        let fonts = layout.fonts.into_iter().next().expect("a layout holds fonts");
         let title = if title.is_empty() { path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned()) } else { title };
         TextBook {
             path: path.to_owned(),
@@ -55,7 +56,7 @@ impl TextBook {
             anchors: layout.anchors,
             chapters,
             zip: Mutex::new(zip),
-            raster: Mutex::new((layout.fonts, SwashCache::new())),
+            raster: Mutex::new((fonts, SwashCache::new())),
             layers: Mutex::new(VecDeque::new()),
             closed: Cancel::new(),
         }

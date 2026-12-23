@@ -27,6 +27,9 @@ crossbeam-channel.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

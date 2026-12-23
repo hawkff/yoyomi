@@ -40,6 +40,12 @@ use yoyomi_view::{Resident, ViewEvent};
 
 use crate::app::{App, Event};
 
+/// Books lay out through many small allocations on several threads, which
+/// musl's allocator, in the static release builds, serves one at a time.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 yy reads comics and books in the terminal.
 

@@ -1,7 +1,7 @@
 //! EPUB 2 and 3: the container, the package, the spine in reading order and
 //! the navigation document or NCX.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 
@@ -23,6 +23,11 @@ const NCX_MEDIA: &str = "application/x-dtbncx+xml";
 struct Item {
     name: String,
     media: String,
+}
+
+/// Whether the layout reads `item` as markup rather than as a picture.
+fn is_document(item: &Item) -> bool {
+    matches!(item.media.as_str(), "application/xhtml+xml" | "image/svg+xml")
 }
 
 pub(crate) fn open(path: &Path) -> Result<TextBook> {
@@ -85,9 +90,17 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
     }
 
     let mut layout = Layout::new()?;
+    // Parsed before the layout, so all cores shape the text of small documents together.
+    let mut docs = VecDeque::new();
+    let spine = || opf.child("spine").children.iter().filter(|r| r.name.local == "itemref");
+    for Item { name, .. } in spine().filter_map(|r| manifest.get(r.attr("idref"))).filter(|item| is_document(item)) {
+        let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
+        layout.foresee(&mut pkg, name, &doc, &resources);
+        docs.push_back(doc);
+    }
     let mut linear = false;
-    for itemref in opf.child("spine").children.iter().filter(|r| r.name.local == "itemref") {
-        let Item { name, media } = manifest
+    for itemref in spine() {
+        let item = manifest
             .get(itemref.attr("idref"))
             .ok_or_else(|| invalid(format!("EPUB spine references missing manifest item: {}", itemref.attr("idref"))))?;
         match itemref.attr("linear") {
@@ -95,11 +108,12 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
             "no" => {}
             _ => return Err(invalid("EPUB invalid spine linear value")),
         }
+        let Item { name, media } = item;
         let first = layout.pages.len();
         layout.anchor(name, first);
         match media.as_str() {
-            "application/xhtml+xml" | "image/svg+xml" => {
-                let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
+            _ if is_document(item) => {
+                let doc = docs.pop_front().expect("every document was parsed above");
                 layout.document(&mut pkg, name, &doc, &resources).map_err(|e| invalid(format!("EPUB {name}: {e}")))?;
             }
             media if media.starts_with("image/") => layout.add_image(&mut pkg, name, &resources)?,
