@@ -43,7 +43,7 @@ pub(crate) fn open(data: &[u8], path: &Path) -> Result<TextBook> {
         if media == "image/jpg" {
             media = "image/jpeg".to_owned();
         }
-        let raster = media.strip_prefix("image/").is_some_and(|ext| matches!(ext, "jpeg" | "png" | "gif" | "webp" | "bmp"));
+        let raster = media.strip_prefix("image/").is_some_and(|ext| matches!(ext, "jpeg" | "png" | "gif" | "webp" | "bmp" | "avif" | "jxl"));
         let payload = STANDARD.decode(n.all_text().split_whitespace().collect::<String>());
         // References to a broken or non-raster binary drop with it.
         let (Ok(payload), true, false) = (payload, raster, n.attr("id").is_empty()) else { continue };

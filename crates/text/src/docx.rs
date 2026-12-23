@@ -15,7 +15,7 @@ use crate::layout::{DEPTH_ATTR, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_TOKENS, Package
 use crate::path::resolve;
 use crate::xml::{self, MAX_DEPTH, Node, XHTML};
 
-const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "jxl"];
 
 /// Namespaces whose markup-compatibility choices the reader understands.
 const KNOWN_NAMESPACES: [&str; 6] = [
