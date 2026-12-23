@@ -1,6 +1,7 @@
 //! A search through one book, page by page on the job pool.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,6 +23,48 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// inside a word, as ΟΔΥΣ in ΟΔΥΣΣΕΥΣ does, ends in ς.
 fn searchable(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where `term`, in the searchable form `Search::term` gives, lies in
+/// `lines`: for each match in reading order, the runes it covers on each line
+/// it runs over, as a line index and a range of rune indexes. The lines fold
+/// as `searchable` folds the text a search reads. A line whose flag is set
+/// ends in a line break; the others run on into the next line, as the lines
+/// of a paragraph do in `Book::page_text`. Folding can change the number of
+/// characters, so each folded byte keeps the line and rune it came from.
+pub fn find_in_lines<'a>(lines: impl IntoIterator<Item = (&'a str, bool)>, term: &str) -> Vec<(usize, Range<usize>)> {
+    let mut found = Vec::new();
+    if term.is_empty() {
+        return found;
+    }
+    let (mut folded, mut origin) = (String::new(), Vec::new());
+    for (n, (text, breaks)) in lines.into_iter().enumerate() {
+        for (rune, c) in text.chars().chain(breaks.then_some('\n')).enumerate() {
+            if c.is_whitespace() {
+                if !folded.is_empty() && !folded.ends_with(' ') {
+                    folded.push(' ');
+                    origin.push((n, rune));
+                }
+                continue;
+            }
+            for c in c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c }) {
+                folded.push(c);
+                origin.extend(std::iter::repeat_n((n, rune), c.len_utf8()));
+            }
+        }
+    }
+    for (start, hit) in folded.match_indices(term) {
+        let mut runs: Vec<(usize, Range<usize>)> = Vec::new();
+        // Spaces lie between words and lines, so the runs keep to the words.
+        for (&(n, rune), _) in origin[start..start + hit.len()].iter().zip(hit.bytes()).filter(|&(_, byte)| byte != b' ') {
+            match runs.last_mut() {
+                Some((line, runes)) if *line == n => runes.end = rune + 1,
+                _ => runs.push((n, rune..rune + 1)),
+            }
+        }
+        found.extend(runs);
+    }
+    found
 }
 
 /// Whether `book` can have text without OCR: text pages, or rendered pages,
@@ -341,6 +384,28 @@ mod tests {
         assert_eq!(searchable("  HELLO\n\t Reader  "), "hello reader");
         assert_eq!(searchable(""), "");
         assert!(searchable("ΟΔΥΣΣΕΥΣ").contains(&searchable("ΟΔΥΣ")), "a term ending in capital sigma inside a word");
+    }
+
+    #[test]
+    fn find_in_lines_maps_folded_matches_back_to_runes() {
+        let find = |lines: &[(&str, bool)], term: &str| find_in_lines(lines.iter().copied(), &searchable(term));
+        // A phrase over a line break, and a match inside a word.
+        assert_eq!(find(&[("say Hello", true), ("  READER now", true)], "hello reader"), [(0, 4..9), (1, 2..8)]);
+        assert_eq!(find(&[("unreadable", true)], "READ"), [(0, 2..6)]);
+        // İ folds to two characters, so the runes after it keep their own indexes.
+        assert_eq!(find(&[("İstanbul İz", true)], "İZ"), [(0, 9..11)]);
+        assert_eq!(find(&[("İstanbul", true)], "stan"), [(0, 1..5)]);
+        // Lines of a paragraph run on into the next, as `Book::page_text` joins them.
+        assert_eq!(find(&[("exam", false), ("ple", true), ("ple", true)], "example"), [(0, 0..4), (1, 0..3)]);
+        assert_eq!(find(&[("ΟΔΥΣΣΕΥΣ", true)], "ΟΔΥΣ"), [(0, 0..4)]);
+        assert_eq!(find(&[("two two", true)], "two"), [(0, 0..3), (0, 4..7)]);
+        assert!(find(&[("text", true)], "").is_empty());
+        // Every match agrees with the search's own test.
+        for text in ["İstanbul İz", "ΟΔΥΣΣΕΥΣ ς", "Straße  STRASSE"] {
+            for term in ["iz", "οδυσ", "straße", "strasse", "σ"] {
+                assert_eq!(searchable(text).contains(term), !find(&[(text, true)], term).is_empty(), "{term} in {text}");
+            }
+        }
     }
 
     #[test]

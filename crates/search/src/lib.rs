@@ -5,4 +5,4 @@ mod ocr;
 mod search;
 
 pub use ocr::tesseract_available;
-pub use search::{Progress, Search, may_have_text};
+pub use search::{Progress, Search, find_in_lines, may_have_text};
