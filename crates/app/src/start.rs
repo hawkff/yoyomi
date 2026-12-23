@@ -91,7 +91,10 @@ impl Start {
         for (i, (book, at)) in recent.iter().enumerate() {
             let page = if at.pages > 0 { format!("{}/{}", at.page + 1, at.pages) } else { format!("p.{}", at.page + 1) };
             let room = cols.saturating_sub(page.len() as u16 + 6);
-            let name = truncate(&title(book.path()), room);
+            // Books with one title, such as a comic in two formats, show their extensions.
+            let twin = recent.iter().any(|(other, _)| other != book && title(other.path()) == title(book.path()));
+            let name = if twin { safe_text(&book.path().file_name().unwrap_or_default().to_string_lossy()) } else { title(book.path()) };
+            let name = truncate(&name, room);
             let pad = usize::from(room).saturating_sub(width(&name)) + 2;
             let (mark, style) = if i == self.cursor { (">", accent) } else { (" ", Style::new()) };
             lines.push([(format!("{mark} {} {name}{}", i + 1, " ".repeat(pad)), style), (page, dim)]);
@@ -284,6 +287,13 @@ mod tests {
             assert!(cols < 40 || all.contains("> 1 Berserk v03") && all.contains("45/210"), "{all}");
             assert!(!all.contains('\x1b'));
         }
+    }
+
+    #[test]
+    fn books_with_one_title_show_their_extensions() {
+        let (rows, _) = rows(&start(&["/a/big.cb7", "/a/big.cbt", "/a/other.cbz"]), 60, 10);
+        let all = rows.join("\n");
+        assert!(all.contains("1 big.cb7") && all.contains("2 big.cbt") && all.contains("3 other "), "{all}");
     }
 
     #[test]

@@ -2793,6 +2793,7 @@ dependencies = [
  "crossterm",
  "mimalloc",
  "ratatui",
+ "signal-hook",
  "tempfile",
  "yoyomi-core",
  "yoyomi-formats",

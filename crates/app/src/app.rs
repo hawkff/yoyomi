@@ -44,6 +44,8 @@ const SETTLE_TIME: Duration = Duration::from_millis(300);
 /// What reaches the event loop besides view events.
 pub enum Event {
     Input(Input),
+    /// The terminal closed, or the system asked the reader to end.
+    Closed,
     /// Reading the terminal failed; no more input will come.
     InputFailed(io::Error),
     /// A book that opened on a job thread for the open `request`, or why it
@@ -463,6 +465,7 @@ impl App {
             Event::Input(Input::Resize(cols, rows)) => self.resize(cols, rows, Instant::now()),
             Event::Input(_) => {}
             Event::InputFailed(error) => self.input_error = Some(error),
+            Event::Closed => self.quit = Some(Quit::Save),
             Event::Opened { request, book } => self.on_opened(request, book),
             Event::Recent(recent) => self.start.set(recent),
             Event::Chapters(book, chapters) => self.on_chapters(&book, chapters),
@@ -2322,6 +2325,9 @@ pub(crate) mod tests {
     #[test]
     fn quit_keys_choose_the_save_policy() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut app = reader(5);
+        app.on_event(Event::Closed);
+        assert_eq!(app.quit, Some(Quit::Save), "a closed terminal");
         for (key, quit) in [(KeyCode::Char('q').into(), Quit::Save), (KeyCode::Char('Q').into(), Quit::Clear), (ctrl_c, Quit::Save)] {
             let mut app = reader(5);
             app.on_event(Event::Input(Input::Key(key)));
