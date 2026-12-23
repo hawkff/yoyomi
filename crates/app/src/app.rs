@@ -27,6 +27,8 @@ use crate::search::{self, LineKey};
 use crate::select::{self, Outcome, Select};
 use crate::shot;
 
+mod right_to_left;
+
 const ZOOM_STEP: f64 = 1.25;
 const ZOOM_MAX: f64 = 8.0;
 /// Percent of the pane's width `[` and `]` take from or add to a theater
@@ -51,6 +53,8 @@ pub enum Event {
     },
     /// The outline of an open book, or why it could not be read.
     Chapters(Arc<PageCache>, Result<Vec<Chapter>, String>),
+    /// An open book says it reads right to left.
+    RightToLeft(Arc<PageCache>),
     /// Where a screenshot went, or why it failed.
     Shot(Result<PathBuf, String>),
     /// The text layer of `page` of `book`, loaded on a job thread.
@@ -122,6 +126,10 @@ struct Pane {
     loading: bool,
     /// The book's outline once it loaded, or why it did not.
     chapters: Option<Result<Vec<Chapter>, String>>,
+    /// Whether spreads run right to left, once the reader chose with `m`.
+    right_to_left: Option<bool>,
+    /// The book said it reads right to left.
+    book_right_to_left: bool,
 }
 
 impl Default for Pane {
@@ -142,6 +150,8 @@ impl Default for Pane {
             uploads: Vec::new(),
             loading: false,
             chapters: None,
+            right_to_left: None,
+            book_right_to_left: false,
         }
     }
 }
@@ -365,14 +375,15 @@ impl App {
         let last = book.len().saturating_sub(1);
         let key = BookKey::new(book.path());
         let saved = self.positions.get(&key);
-        self.load_chapters(&book);
+        self.load_metadata(&book);
         if i == self.active && self.menu.as_ref().is_some_and(|menu| menu.kind == Kind::Chapters) {
             // The menu lists the chapters of the book this one replaces.
             self.close_overlay();
         }
         self.cancel_searches();
         let name = mem::take(&mut self.panes[i].name);
-        self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, ..Pane::default() };
+        let right_to_left = saved.and_then(|saved| saved.right_to_left);
+        self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, right_to_left, ..Pane::default() };
         self.pin_shown();
         self.serve_books();
         // A split keeps its layout; a single pane takes the saved one.
@@ -397,11 +408,16 @@ impl App {
         }
     }
 
-    /// Reads the outline of `book` in the background, for the chapter menu
-    /// and the chapter in the title.
-    fn load_chapters(&self, book: &Arc<PageCache>) {
+    /// Reads the reading direction of `book` in the background, then its
+    /// outline, for the chapter menu and the chapter in the title. Comics
+    /// keep both in ComicInfo.xml, which a solid RAR may decode a long way
+    /// to reach.
+    fn load_metadata(&self, book: &Arc<PageCache>) {
         let (book, events) = (book.clone(), self.events.clone());
         self.jobs.spawn(Priority::Neighbor, &Cancel::new(), move || {
+            if book.right_to_left(&Cancel::new()).unwrap_or(false) {
+                let _ = events.send(Event::RightToLeft(book.clone()));
+            }
             let chapters = book.chapters(&Cancel::new()).map_err(|error| error.to_string());
             let _ = events.send(Event::Chapters(book, chapters));
         });
@@ -436,6 +452,7 @@ impl App {
             Event::InputFailed(error) => self.input_error = Some(error),
             Event::Opened { request, book } => self.on_opened(request, book),
             Event::Chapters(book, chapters) => self.on_chapters(&book, chapters),
+            Event::RightToLeft(book) => self.on_right_to_left(&book),
             Event::Shot(Ok(path)) => self.status = format!("saved {}", path.display()),
             Event::Shot(Err(error)) => self.status = format!("screenshot failed: {error}"),
             Event::TextLayer { book, page, layer } => self.text_layer(&book, page, layer),
@@ -645,7 +662,8 @@ impl App {
         let transform = Transform { highlights, ..pane.transform() };
         let body = self.body_box(i);
         let grid = Grid::new(body.cols, body.rows);
-        PageRequest { page: pane.page, spread, grid, margin: self.margin(), transform, selected_page, text_top: pane.text_top }
+        let right_to_left = spread && pane.reads_right_to_left();
+        PageRequest { page: pane.page, spread, right_to_left, grid, margin: self.margin(), transform, selected_page, text_top: pane.text_top }
     }
 
     fn strip_request(&self, i: usize) -> StripRequest {
@@ -854,6 +872,7 @@ impl App {
                 self.spread = !self.spread;
                 self.show_pane(active);
             }
+            "m" => self.toggle_right_to_left(),
             "t" => self.toggle_strip(false),
             "T" => self.toggle_strip(true),
             "[" | "]" if self.webtoon && self.theater => {
@@ -1181,7 +1200,8 @@ impl App {
             && pane.quarter_turns == 0
         {
             let text_images = self.renderer.kind() != RendererKind::HalfBlock;
-            slots = select::slots(shown, self.scene_box(i), self.rows, |page| match reader.book.kind(page) {
+            let right_to_left = self.spread_halves(i).is_some() && pane.reads_right_to_left();
+            slots = select::slots(shown, self.scene_box(i), self.rows, right_to_left, |page| match reader.book.kind(page) {
                 PageKind::Rendered => true,
                 PageKind::Text => text_images,
                 _ => false,
@@ -1221,6 +1241,9 @@ impl App {
         let mut path = format!("b/{}/?p={}", self.active, pane.page);
         if pane.invert {
             path.push_str("&invert=1");
+        }
+        if pane.reads_right_to_left() {
+            path.push_str("&rtl=1");
         }
         self.serve_books();
         self.status = match self.web.open(&path) {
@@ -1275,6 +1298,7 @@ impl App {
             zoom: pane.zoom,
             center: pane.center,
             spread: self.spread && !self.split,
+            right_to_left: pane.reads_right_to_left(),
             invert: pane.invert,
             glide_ms: self.settings.glide_ms,
             theater_width: self.settings.theater_width,
@@ -1302,6 +1326,7 @@ impl App {
             }
         };
         let state = outcome.state;
+        self.take_native_direction(state.right_to_left);
         self.settings.theater_width = state.theater_width.clamp(Settings::MIN_THEATER_WIDTH, 100);
         self.set_glide(state.glide_ms);
         match outcome.action {
@@ -1625,14 +1650,14 @@ impl App {
 
     /// The errors of the pages of pane `i`'s spread that failed, each with
     /// the first column and the width of its half. The pager reports errors
-    /// in slot order, so they go to the halves no layer fills.
+    /// in page order, so they go to the halves no layer fills.
     pub fn spread_errors(&self, i: usize) -> Vec<((u16, u16), String)> {
         let pane = &self.panes[i];
         let (Some(shown), Some(reader), Some(halves)) = (&pane.shown, &pane.reader, self.spread_halves(i)) else { return Vec::new() };
         if pane.error.is_some() {
             return Vec::new();
         }
-        let half = halves[0].1;
+        let half = halves[0].1.min(halves[1].1);
         let slots = if shown.page + 1 < reader.book.len() { 2 } else { 1 };
         let filled = |right: bool| {
             shown.scene.layers.iter().any(|layer| match layer {
@@ -1644,20 +1669,23 @@ impl App {
                 _ => false,
             })
         };
-        let open = halves.into_iter().take(slots).enumerate().filter(|&(slot, _)| !filled(slot == 1)).map(|(_, columns)| columns);
+        let right = |&(x, _): &(u16, u16)| x > halves[0].0.min(halves[1].0);
+        let open = halves.into_iter().take(slots).filter(|columns| !filled(right(columns)));
         open.zip(shown.errors.iter().cloned()).collect()
     }
 
-    /// The first column and the width of each half of pane `i`'s body in a
-    /// spread: the left half takes half the columns but the gap, the right
-    /// one the rest after it.
+    /// The first column and the width of the halves of pane `i`'s body in a
+    /// spread, in page order: the left half takes half the columns but the
+    /// gap, the right one the rest after it, and right to left the first
+    /// page takes the right one.
     pub fn spread_halves(&self, i: usize) -> Option<[(u16, u16); 2]> {
         if !self.spread || self.split || self.webtoon {
             return None;
         }
         let body = self.body_box(i);
         let half = body.cols.saturating_sub(1) / 2;
-        Some([(body.x, half), (body.x + half + 1, body.cols.saturating_sub(half + 1))])
+        let halves = [(body.x, half), (body.x + half + 1, body.cols.saturating_sub(half + 1))];
+        Some(if self.panes[i].reads_right_to_left() { [halves[1], halves[0]] } else { halves })
     }
 
     /// The left part of the status bar.
@@ -1697,7 +1725,8 @@ impl App {
         self.web.close();
         let settings = self.settings.save().err().map(|error| format!("save settings: {error}"));
         let native = self.native_save.take().zip(self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone()));
-        let mut readers: Vec<(Reader, usize)> = self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page))).collect();
+        let mut readers: Vec<(Reader, usize, Option<bool>)> =
+            self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page, pane.right_to_left))).collect();
         // The active pane saves last, so its page wins when both show one book.
         if self.active == 0 {
             readers.reverse();
@@ -1706,7 +1735,7 @@ impl App {
             return settings;
         }
         let read_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
-        for (reader, page) in &readers {
+        for (reader, page, right_to_left) in &readers {
             let key = &reader.key;
             if self.quit != Some(Quit::Save) {
                 self.positions.delete(key);
@@ -1727,7 +1756,7 @@ impl App {
                 }
                 _ => Position { page: *page, ..Position::default() },
             };
-            self.positions.set(key, Position { read_at, pages: reader.book.len(), ..position });
+            self.positions.set(key, Position { read_at, pages: reader.book.len(), right_to_left: *right_to_left, ..position });
         }
         let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
         let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));

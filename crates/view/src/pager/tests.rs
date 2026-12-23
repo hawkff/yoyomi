@@ -188,7 +188,16 @@ fn lease_of(event: &ViewEvent) -> Option<Lease> {
 }
 
 fn request(page: usize, spread: bool) -> PageRequest {
-    PageRequest { page, spread, grid: Grid::new(21, 10), margin: Grid::default(), transform: Transform::default(), selected_page: page, text_top: 0 }
+    PageRequest {
+        page,
+        spread,
+        right_to_left: false,
+        grid: Grid::new(21, 10),
+        margin: Grid::default(),
+        transform: Transform::default(),
+        selected_page: page,
+        text_top: 0,
+    }
 }
 
 fn upload_bytes(updates: &[Update]) -> usize {
@@ -263,6 +272,28 @@ fn spreads_ready_the_next_pair() {
     let back = rig.pager.show(request(0, true));
     assert!(back.shown.is_some() && back.uploads.is_empty());
     assert_eq!(rig.renders(), 6, "only pages 4 and 5 rendered since");
+}
+
+#[test]
+fn right_to_left_spreads_put_the_first_page_on_the_right() {
+    let mut rig = rig(RendererKind::Kitty, 5, false);
+    let rtl = |page: usize, spread: bool| PageRequest { right_to_left: true, ..request(page, spread) };
+    rig.pager.show(rtl(0, true));
+    // Page 0 takes the right slot and page 1 the left one; the layers keep page order.
+    assert_eq!(columns(&shown(rig.settle())), [At { col: 13, row: 1 }, At { col: 2, row: 1 }]);
+    assert_eq!(rig.renders(), 4, "pages 0 and 1, then 2 and 3");
+    let next = rig.pager.show(rtl(2, true)).shown.expect("pages 2 and 3 are ready");
+    assert_eq!(columns(&next), [At { col: 13, row: 1 }, At { col: 2, row: 1 }]);
+    rig.settle();
+    // The lone last page stands on the right, from the frame readied for it.
+    let last = rig.pager.show(rtl(4, true)).shown.expect("page 4 is ready");
+    assert_eq!((columns(&last), rig.renders()), (vec![At { col: 13, row: 1 }], 5));
+    // Left to right shows the same frames, so a toggle renders nothing.
+    let ltr = rig.pager.show(request(4, true)).shown.expect("page 4 is ready");
+    assert_eq!((columns(&ltr), rig.renders()), (vec![At { col: 2, row: 1 }], 5));
+    // A single page sits in the middle either way.
+    let single = rig.pager.slots(&rtl(0, false));
+    assert_eq!((single.len(), single[0].col, single[0].cols), (1, 0, 21));
 }
 
 #[test]
@@ -670,8 +701,13 @@ fn text_pages_show_as_plain_text_under_half_blocks() {
     assert_eq!(at, At::default());
     let (scrolled, _) = lines(pager.show(PageRequest { text_top: 2, ..request.clone() }));
     assert_eq!(scrolled, ["five      ", "xxxxxxxxxx", "\u{2193} 2 more \u{b7}"]);
-    let (end, _) = lines(pager.show(PageRequest { text_top: 99, ..request }));
+    let (end, _) = lines(pager.show(PageRequest { text_top: 99, ..request.clone() }));
     assert_eq!(end, ["xxxxxxxxxx"; 3], "scrolling stops at the last row");
+    // A right-to-left spread puts the first text page in the right half.
+    let spread = PageRequest { grid: Grid::new(21, 3), spread: true, right_to_left: true, ..request };
+    let shown = pager.show(spread).shown.expect("plain text shows at once");
+    let places: Vec<At> = shown.scene.layers.iter().map(|layer| if let Layer::Text { at, .. } = layer { *at } else { panic!("{layer:?}") }).collect();
+    assert_eq!(places, [At { col: 11, row: 0 }, At { col: 0, row: 0 }]);
     assert!(renderer.renders.lock().is_empty() && pager.running.is_empty(), "text pages render no pixels");
 }
 

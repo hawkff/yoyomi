@@ -428,7 +428,8 @@ fn clicks_map_through_the_painted_crop_and_rotation() {
                 errors: Vec::new(),
             };
             let size = Grid::new(200 * scale, 100 * scale);
-            rig.reader.painted = Some(Painted { shown, size, webtoon: false, spread: false, quarter_turns, zoom: 2.0, center: (0.5, 0.5) });
+            rig.reader.painted =
+                Some(Painted { shown, size, webtoon: false, spread: false, right_to_left: false, quarter_turns, zoom: 2.0, center: (0.5, 0.5) });
             let (page, x, y) = rig.reader.page_point(0.3, 0.3).expect("a point on the page");
             assert!(page == 3 && (x - want.0).abs() < 1e-9 && (y - want.1).abs() < 1e-9, "scale {scale} turns {quarter_turns}: {page} {x} {y}");
             for (fx, fy) in [(0.0, 0.0), (1.0, 1.0), (-0.1, 0.5), (f64::NAN, 0.5)] {
@@ -449,6 +450,23 @@ fn spread_and_webtoon_clicks_find_their_page() {
     rig.frame();
     let (page, x, y) = rig.reader.page_point(0.1, 0.7).expect("a point on page 1");
     assert!(page == 1 && (x - 0.1).abs() < 1e-9 && (y - 0.15).abs() < 1e-9, "{page} {x} {y}");
+}
+
+#[test]
+fn m_puts_the_first_page_of_a_spread_on_the_right() {
+    let mut rig = rig(book(pages(3, 200, 100), None), State { spread: true, ..State::default() }, (808, 200));
+    rig.frame();
+    rig.keys(&["m"]);
+    assert!(rig.reader.state().right_to_left);
+    rig.frame();
+    let page_at = |rig: &Rig, fx: f64| rig.reader.page_point(fx, 0.5).map(|(page, ..)| page);
+    assert_eq!((page_at(&rig, 0.8), page_at(&rig, 0.2)), (Some(0), Some(1)), "page 1 on the right, page 2 on the left");
+    rig.keys(&["j"]);
+    rig.frame();
+    assert_eq!(rig.reader.state().page, 2, "j still turns forward");
+    assert_eq!((page_at(&rig, 0.8), page_at(&rig, 0.2)), (Some(2), None), "the lone last page stands on the right");
+    rig.keys(&["t", "m"]);
+    assert!(rig.reader.state().right_to_left, "m leaves webtoon mode alone");
 }
 
 #[test]
