@@ -1569,7 +1569,6 @@ impl App {
             Some(start::Action::Open(book)) => self.open_in(0, book.path(), None),
             Some(start::Action::Forget(book)) => {
                 self.positions.delete(&book);
-                self.save_positions();
                 self.load_recent();
             }
             None => {}
@@ -1839,16 +1838,11 @@ impl App {
         Some((reader.key.clone(), place))
     }
 
-    /// Saves the place in the book that is about to leave pane `i`.
+    /// Keeps the place in the book that is about to leave pane `i`. `finish`
+    /// writes it: a save waits for the disk, which would hold up the keys.
     fn keep_place(&mut self, i: usize) {
-        let Some((key, place)) = self.place(i) else { return };
-        self.positions.set(&key, place);
-        self.save_positions();
-    }
-
-    fn save_positions(&mut self) {
-        if let Err(error) = self.positions.save() {
-            self.report(format!("save progress: {error}"));
+        if let Some((key, place)) = self.place(i) {
+            self.positions.set(&key, place);
         }
     }
 
@@ -1861,9 +1855,6 @@ impl App {
         let native = self.native_save.take();
         // The active pane saves last, so its page wins when both show one book.
         let open: Vec<_> = [1 - self.active, self.active].into_iter().filter_map(|i| self.place(i)).collect();
-        if open.is_empty() {
-            return settings;
-        }
         let active = self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone());
         for (key, place) in open {
             match (self.quit, native) {

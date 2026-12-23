@@ -83,16 +83,21 @@ impl Rar {
         }
         let start = || {
             let (volumes, budget, stop) = (self.volumes.clone(), self.budget, self.closing.child());
-            Pass::start("rar-pass", move |pass| {
-                let options = ArchiveReadOptions::new().with_max_total_output_bytes(budget).with_cancellation(&stop);
-                rars::extract_volumes_to_with_options(&volumes, options, |meta| {
-                    if !pass.begin(entry_name(&meta.name_lossy())) {
-                        return Err(rars::Error::Cancelled);
-                    }
-                    Ok(Box::new(pass.writer()) as Box<dyn Write>)
-                })
-                .map_err(rar_error)
-            })
+            let halt = stop.clone();
+            Pass::start(
+                "rar-pass",
+                move || halt.cancel(),
+                move |pass| {
+                    let options = ArchiveReadOptions::new().with_max_total_output_bytes(budget).with_cancellation(&stop);
+                    rars::extract_volumes_to_with_options(&volumes, options, |meta| {
+                        if !pass.begin(entry_name(&meta.name_lossy())) {
+                            return Err(rars::Error::Cancelled);
+                        }
+                        Ok(Box::new(pass.writer()) as Box<dyn Write>)
+                    })
+                    .map_err(rar_error)
+                },
+            )
         };
         self.passes.read((0, self.orders[index]), name, cancel, || self.closing.is_cancelled(), start)
     }

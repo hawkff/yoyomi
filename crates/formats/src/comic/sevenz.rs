@@ -72,7 +72,7 @@ impl SevenZ {
         let (block, order) = self.places[index].ok_or_else(|| Error::Format(format!("7z entry {name} has no data")))?;
         let start = || {
             let (path, archive, budget) = (self.path.clone(), self.archive.clone(), self.budget);
-            Pass::start("7z-pass", move |pass| decode_block(pass, &path, &archive, block, budget))
+            Pass::start("7z-pass", || {}, move |pass| decode_block(pass, &path, &archive, block, budget))
         };
         self.passes.read((block, order), name, cancel, || self.closed.is_cancelled(), start)
     }

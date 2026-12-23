@@ -91,12 +91,10 @@ impl Tar {
     }
 }
 
-/// Whether `header` is a POSIX or GNU tar header (`ustar` at 257), or an
-/// older one whose checksum holds.
+/// Whether `header` is a tar header. Its checksum decides, which POSIX, GNU
+/// and older headers all carry; the `ustar` mark alone can be text of another
+/// file.
 fn is_tar(header: &[u8; 512]) -> bool {
-    if &header[257..262] == b"ustar" {
-        return true;
-    }
     // The checksum field counts as spaces in its own sum.
     let sum: u32 = header.iter().enumerate().map(|(i, &byte)| if (148..156).contains(&i) { 32 } else { u32::from(byte) }).sum();
     let field = std::str::from_utf8(&header[148..156]).unwrap_or("");
@@ -200,5 +198,9 @@ mod tests {
         assert!(Tar::open(&path).unwrap().is_none());
         fs::write(&path, [0; 1024]).unwrap();
         assert!(Tar::open(&path).unwrap().is_none());
+        let mut book = format!("{:<256}gustar", "<FictionBook>").into_bytes();
+        book.resize(1024, b' ');
+        fs::write(&path, book).unwrap();
+        assert!(Tar::open(&path).unwrap().is_none(), "the mark in the text of a book");
     }
 }

@@ -3,6 +3,7 @@
 //! rav1d builds without its assembly, so no assembler joins the build.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -55,7 +56,7 @@ pub(crate) fn decode(bytes: &[u8], cancel: &Cancel) -> Result<RgbaImage> {
     let (width, height) = container.extent(primary)?;
     check_size(width, height)?;
     let mut decoder = Decoder::new()?;
-    let color = decoder.decode(&container.data(primary)?)?;
+    let color = decoder.decode(&container.data(primary)?, cancel)?;
     if (color.width(), color.height()) != (width, height) {
         return Err(malformed("the AV1 frame size differs from the header"));
     }
@@ -64,7 +65,7 @@ pub(crate) fn decode(bytes: &[u8], cancel: &Cancel) -> Result<RgbaImage> {
     drop(color);
     if let Some(alpha) = container.alpha(primary) {
         cancel.check()?;
-        let plane = decoder.decode(&container.data(alpha)?)?;
+        let plane = decoder.decode(&container.data(alpha)?, cancel)?;
         if (plane.width(), plane.height()) != (width, height) {
             return Err(malformed("the alpha plane size differs from the image"));
         }
@@ -280,7 +281,9 @@ impl<'a> Container<'a> {
         let (version, flags) = fields.version()?;
         for _ in 0..fields.u32()? {
             let item = fields.item(version > 0)?;
-            let associations = self.associations.entry(item).or_default();
+            // One entry lists at most 255 properties, which bounds the work per item.
+            let Entry::Vacant(entry) = self.associations.entry(item) else { return Err(malformed("an item lists its properties twice")) };
+            let associations = entry.insert(Vec::new());
             for _ in 0..fields.u8()? {
                 // The top bit marks an essential property.
                 let index = if flags & 1 == 1 { usize::from(fields.u16()? & 0x7fff) } else { usize::from(fields.u8()? & 0x7f) };
@@ -351,10 +354,13 @@ impl<'a> Container<'a> {
         Ok(data)
     }
 
-    /// Applies `item`'s rotations and mirrors in their association order.
+    /// Applies the rotation and the mirror of `item` in their association
+    /// order. The first of each counts, as for `turns`.
     fn transform(&self, item: u32, mut image: RgbaImage) -> RgbaImage {
-        for (kind, data) in self.properties(item) {
-            let Some(&value) = data.first() else { continue };
+        let mut applied = Vec::new();
+        for (kind, data) in self.properties(item).filter(|(kind, _)| kind == b"irot" || kind == b"imir") {
+            let Some(&value) = data.first().filter(|_| !applied.contains(&kind)) else { continue };
+            applied.push(kind);
             image = match (&kind, value) {
                 // irot turns anticlockwise.
                 (b"irot", angle) if angle & 3 == 1 => imageops::rotate270(&image),
@@ -404,8 +410,23 @@ impl Decoder {
         Ok(Decoder(context))
     }
 
-    /// Decodes one AV1 temporal unit to its picture.
-    fn decode(&mut self, av1: &[u8]) -> Result<Picture> {
+    /// Decodes one AV1 temporal unit to its picture, unit by unit, since any
+    /// number of hidden frames can come before the one it shows.
+    fn decode(&mut self, av1: &[u8], cancel: &Cancel) -> Result<Picture> {
+        let mut rest = av1;
+        while !rest.is_empty() {
+            cancel.check()?;
+            let (unit, after) = rest.split_at(unit_len(rest)?);
+            rest = after;
+            if let Some(picture) = self.decode_unit(unit)? {
+                return Ok(picture);
+            }
+        }
+        Err(malformed("the AV1 data holds no picture"))
+    }
+
+    /// Decodes one unit; `None` when no picture is ready after it.
+    fn decode_unit(&mut self, av1: &[u8]) -> Result<Option<Picture>> {
         let context = self.0.ok_or_else(|| malformed("the AV1 decoder did not open"))?;
         let mut data = Dav1dData::default();
         // SAFETY: `data` is valid for writes; the buffer it returns holds `av1.len()` bytes.
@@ -432,13 +453,16 @@ impl Decoder {
         };
         // SAFETY: `data` came from dav1d_data_create; unref releases what the decoder did not take.
         unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+        if result == -libc::EAGAIN {
+            return Ok(None);
+        }
         check(result)?;
         let p = &picture.0;
         let chroma = p.p.layout == DAV1D_PIXEL_LAYOUT_I400 || (p.data[1].is_some() && p.data[2].is_some() && p.stride[1] > 0);
         if p.data[0].is_none() || p.stride[0] <= 0 || !chroma {
             return Err(malformed("the AV1 decoder returned no picture"));
         }
-        Ok(picture)
+        Ok(Some(picture))
     }
 }
 
@@ -447,6 +471,29 @@ impl Drop for Decoder {
         // SAFETY: the context came from dav1d_open; close accepts a closed one too.
         unsafe { dav1d_close(Some(NonNull::from(&mut self.0))) };
     }
+}
+
+/// The length of the first open bitstream unit in `av1`, its header and its
+/// size field included. A unit without a size runs to the end.
+fn unit_len(av1: &[u8]) -> Result<usize> {
+    let mut fields = Fields(av1);
+    let header = fields.u8()?;
+    if header & 4 != 0 {
+        fields.u8()?; // the extension
+    }
+    if header & 2 == 0 {
+        return Ok(av1.len());
+    }
+    let mut size = 0;
+    for i in 0..8 {
+        let byte = fields.u8()?;
+        size |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            fields.take(usize::try_from(size).map_err(|_| malformed("an AV1 unit overruns its item"))?)?;
+            return Ok(av1.len() - fields.0.len());
+        }
+    }
+    Err(malformed("an AV1 unit size does not end"))
 }
 
 /// rav1d returns 0 or a negated errno.
@@ -546,21 +593,29 @@ impl Picture {
         self.0.p.h as u32
     }
 
-    /// The rows of plane `index`, and the right shifts from luma to its
-    /// samples.
-    fn plane(&self, index: usize) -> (&[u8], usize, (u32, u32)) {
-        let shifts = match (index, self.0.p.layout) {
+    /// The right shifts from luma to the samples of plane `index`, across
+    /// and down.
+    fn shifts(&self, index: usize) -> (u32, u32) {
+        match (index, self.0.p.layout) {
             (0, _) | (_, DAV1D_PIXEL_LAYOUT_I444) => (0, 0),
             (_, DAV1D_PIXEL_LAYOUT_I422) => (1, 0),
             _ => (1, 1),
-        };
+        }
+    }
+
+    /// The samples of row `y` of plane `index`, without the bytes that pad
+    /// the row, which the decoder leaves unwritten.
+    fn row<S: Sample>(&self, index: usize, y: usize) -> &[u8] {
+        let (across, down) = self.shifts(index);
+        let samples = |size: u32, shift: u32| (size as usize).div_ceil(1 << shift);
+        let (len, rows) = (samples(self.width(), across) * S::BYTES, samples(self.height(), down));
         let stride = self.0.stride[usize::from(index > 0)] as usize;
-        let rows = (self.height() as usize + shifts.1 as usize) >> shifts.1;
-        let Some(data) = self.0.data[index] else { return (&[], stride, shifts) };
+        assert!(y < rows && len <= stride, "a row outside the picture");
+        let data = self.0.data[index].expect("a decoded picture has its planes");
         // SAFETY: rav1d allocates every plane as `rows` rows of `stride` bytes,
-        // which live until the picture is unreferenced on drop.
-        let plane = unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>(), stride * rows) };
-        (plane, stride, shifts)
+        // which live until the picture is unreferenced on drop, and writes the
+        // first `len` bytes of each.
+        unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>().add(y * stride), len) }
     }
 
     /// Writes the picture's colors into the RGB of `image`; `nclx` overrides
@@ -575,12 +630,10 @@ impl Picture {
 
     fn convert<S: Sample>(&self, f: &Factors, image: &mut RgbaImage) {
         let width = self.width() as usize;
-        let (y_plane, y_stride, _) = self.plane(0);
         let mono = self.0.p.layout == DAV1D_PIXEL_LAYOUT_I400;
-        let (u_plane, c_stride, (sx, sy)) = self.plane(1);
-        let (v_plane, _, _) = self.plane(2);
+        let (sx, sy) = self.shifts(1);
         for (y, out) in image.chunks_exact_mut(4 * width).enumerate() {
-            let luma = &y_plane[y * y_stride..][..width * S::BYTES];
+            let luma = self.row::<S>(0, y);
             if mono {
                 for (x, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let gray = to_u8((S::get(luma, x) - f.luma_offset) * f.luma);
@@ -588,9 +641,7 @@ impl Picture {
                 }
                 continue;
             }
-            let row = (y >> sy) * c_stride;
-            let chroma_width = (width + (1 << sx) - 1) >> sx;
-            let (u, v) = (&u_plane[row..][..chroma_width * S::BYTES], &v_plane[row..][..chroma_width * S::BYTES]);
+            let (u, v) = (self.row::<S>(1, y >> sy), self.row::<S>(2, y >> sy));
             for (x, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (luma, cb, cr) = (S::get(luma, x), S::get(u, x >> sx), S::get(v, x >> sx));
                 if f.identity {
@@ -613,9 +664,8 @@ impl Picture {
         let factors = Factors::new(DAV1D_MC_IDENTITY, full_range, self.0.p.bpc);
         let wide = self.0.p.bpc > 8;
         let width = self.width() as usize;
-        let (plane, stride, _) = self.plane(0);
         for (y, out) in image.chunks_exact_mut(4 * width).enumerate() {
-            let row = &plane[y * stride..];
+            let row = if wide { self.row::<Wide>(0, y) } else { self.row::<Narrow>(0, y) };
             for (x, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let sample = if wide { Wide::get(row, x) } else { Narrow::get(row, x) };
                 pixel[3] = to_u8((sample - factors.luma_offset) * factors.luma);
@@ -630,6 +680,34 @@ mod tests {
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat()
+    }
+
+    #[test]
+    fn units_end_where_their_size_says() {
+        assert_eq!(unit_len(&[0x12, 0x00, 0x0a, 0x01, 9]).unwrap(), 2, "a temporal delimiter");
+        assert_eq!(unit_len(&[&[0x0a, 0x80, 0x01][..], &[0; 200]].concat()).unwrap(), 3 + 128);
+        assert_eq!(unit_len(&[0x0e, 0, 1, 7, 7]).unwrap(), 4, "with an extension");
+        assert_eq!(unit_len(&[0x08, 1, 2, 3]).unwrap(), 4, "without a size");
+        for bad in [&[0x0a][..], &[0x0a, 5, 1], &[0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]] {
+            assert!(unit_len(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_item_lists_its_properties_once() {
+        let entry = [0, 1, 2, 1, 1];
+        let ipma = |entries: &[[u8; 5]]| boxed(b"ipma", &[&[0, 0, 0, 0, 0, 0, 0, entries.len() as u8][..], &entries.concat()].concat());
+        let file = |entries: &[[u8; 5]]| {
+            let ipco = boxed(b"ipco", &boxed(b"irot", &[1]));
+            let iprp = boxed(b"iprp", &[ipco, ipma(entries)].concat());
+            let meta = boxed(b"meta", &[&[0, 0, 0, 0][..], &boxed(b"pitm", &[0, 0, 0, 0, 0, 1]), &iprp].concat());
+            [boxed(b"ftyp", b"avif\0\0\0\0avif"), meta].concat()
+        };
+        assert!(Container::parse(&file(&[entry, entry])).err().unwrap().to_string().contains("twice"));
+        // The one rotation, listed twice in one entry, turns the picture once.
+        let file = file(&[entry]);
+        let container = Container::parse(&file).unwrap();
+        assert_eq!((container.turns(1), container.transform(1, RgbaImage::new(4, 2)).dimensions()), (1, (2, 4)));
     }
 
     #[test]

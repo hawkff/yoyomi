@@ -5,6 +5,7 @@
 //! a request for a member at or before its position starts a new one.
 
 use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 
@@ -72,6 +73,8 @@ pub(super) struct Pass {
     /// Wakes the thread and the waiting request on every change.
     wake: Condvar,
     stop: Cancel,
+    /// Stops a decoder that can stop between two writes.
+    on_halt: Box<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -101,12 +104,18 @@ impl PassState {
 
 impl Pass {
     /// Runs `decode` on a thread named `name`. It calls `begin` before each
-    /// member and writes the member to `writer`; its error ends the pass.
-    pub(super) fn start(name: &str, decode: impl FnOnce(&Arc<Pass>) -> Result<()> + Send + 'static) -> Result<Arc<Pass>> {
-        let pass = Arc::new(Pass { state: Mutex::default(), wake: Condvar::new(), stop: Cancel::new() });
+    /// member and writes the member to `writer`; its error or its panic ends
+    /// the pass. `on_halt` runs when the pass is halted.
+    pub(super) fn start(
+        name: &str,
+        on_halt: impl Fn() + Send + Sync + 'static,
+        decode: impl FnOnce(&Arc<Pass>) -> Result<()> + Send + 'static,
+    ) -> Result<Arc<Pass>> {
+        let pass = Arc::new(Pass { state: Mutex::default(), wake: Condvar::new(), stop: Cancel::new(), on_halt: Box::new(on_halt) });
         let runner = pass.clone();
         thread::Builder::new().name(name.into()).spawn(move || {
-            let result = decode(&runner);
+            let result = panic::catch_unwind(AssertUnwindSafe(|| decode(&runner)));
+            let result = result.unwrap_or_else(|_| Err(Error::Format("the archive decoder panicked".into())));
             let mut state = runner.state.lock();
             state.ended = true;
             match result {
@@ -184,6 +193,7 @@ impl Pass {
     /// Stops the thread at its next write without waiting for it.
     fn halt(&self) {
         self.stop.cancel();
+        (self.on_halt)();
         let _state = self.state.lock();
         self.wake.notify_all();
     }
@@ -214,5 +224,38 @@ impl Write for PassWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decoder_that_panics_fails_the_request() {
+        let passes = Passes::default();
+        let start = || {
+            Pass::start(
+                "test-pass",
+                || {},
+                |pass| {
+                    pass.begin("a".into());
+                    panic!("a broken block");
+                },
+            )
+        };
+        let error = passes.read((0, 0), "a", &Cancel::new(), || false, start).unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error}");
+    }
+
+    #[test]
+    fn halting_a_pass_stops_its_decoder() {
+        let stopped = Cancel::new();
+        let on_halt = stopped.clone();
+        let passes = Passes::default();
+        let start = || Pass::start("test-pass", move || on_halt.cancel(), |pass| pass.begin("a".into()).then_some(()).ok_or(Error::Cancelled));
+        assert_eq!(passes.read((0, 0), "a", &Cancel::new(), || false, start).unwrap(), b"");
+        passes.close();
+        assert!(stopped.is_cancelled());
     }
 }
