@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::draw::{safe_text, truncate};
 
 /// The extensions of the books yoyomi opens; the picker matches them in any case.
-const BOOK_EXTENSIONS: &[&str] = &["cbz", "zip", "cbr", "rar", "epub", "fb2", "docx", "doc", "pdf", "djvu", "djv"];
+const BOOK_EXTENSIONS: &[&str] = &["cbz", "zip", "cbr", "rar", "cb7", "7z", "cbt", "tar", "epub", "fb2", "docx", "doc", "pdf", "djvu", "djv"];
 
 /// What a key asks the app to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -169,14 +169,16 @@ mod tests {
     #[test]
     fn lists_folders_then_books_in_any_case() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["b.CBZ", "a.pdf", "notes.txt", ".hidden.cbz", "c.Djvu", "noext", "d.EPUB", "e.fb2", "f.Docx", "g.DOC"] {
+        for name in
+            ["b.CBZ", "a.pdf", "notes.txt", ".hidden.cbz", "c.Djvu", "noext", "d.EPUB", "e.fb2", "f.Docx", "g.DOC", "h.CB7", "i.cbt", "j.tar.gz"]
+        {
             fs::write(dir.path().join(name), b"").unwrap();
         }
         fs::create_dir(dir.path().join("zines")).unwrap();
         fs::create_dir(dir.path().join(".git")).unwrap();
         let mut picker = Picker::new(dir.path().to_owned());
         picker.show();
-        assert_eq!(names(&picker), ["zines", "a.pdf", "b.CBZ", "c.Djvu", "d.EPUB", "e.fb2", "f.Docx", "g.DOC"]);
+        assert_eq!(names(&picker), ["zines", "a.pdf", "b.CBZ", "c.Djvu", "d.EPUB", "e.fb2", "f.Docx", "g.DOC", "h.CB7", "i.cbt"]);
     }
 
     #[test]

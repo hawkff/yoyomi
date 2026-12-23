@@ -1,23 +1,19 @@
 //! RAR archives through rars. Entries of a plain archive decode on their own.
 //! Solid entries, and every entry of a split archive, come from one
-//! sequential pass: rars pushes the whole archive through writers in order,
-//! so a background thread runs the pass and pauses it inside those writers
-//! whenever no request wants what comes next. A pass keeps its place between
-//! requests and starts over only for an entry at or before its position.
+//! sequential pass (see `pass`): rars pushes the whole archive through
+//! writers in order.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 
-use parking_lot::{Condvar, Mutex};
 use rars::volume_name::{self, VolumeNaming};
 use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
 use yoyomi_core::{Cancel, Error, MAX_PAGE_BYTES, Result};
 
-use super::Entry;
-use crate::{CANCEL_POLL, lock_or_cancel};
+use super::pass::{Pass, Passes};
+use super::{Entry, entry_name};
 
 pub(super) struct Rar {
     volumes: Arc<[rars::Archive]>,
@@ -33,10 +29,7 @@ pub(super) struct Rar {
     budget: u64,
     /// Cancels every pass and plain read when the book closes.
     closing: ReadCancellation,
-    /// Serializes requests for the pass.
-    requests: Mutex<()>,
-    /// The current pass. Held only briefly, so `close` never waits on it.
-    pass: Mutex<Option<Arc<Pass>>>,
+    passes: Passes,
 }
 
 impl Rar {
@@ -78,8 +71,7 @@ impl Rar {
             sequential,
             budget: (1 << 30).max(size.saturating_mul(100)),
             closing: ReadCancellation::new(),
-            requests: Mutex::new(()),
-            pass: Mutex::new(None),
+            passes: Passes::default(),
         };
         Ok(Some((rar, entries)))
     }
@@ -89,27 +81,20 @@ impl Rar {
         if !self.sequential {
             return self.read_plain(index, cancel);
         }
-        let _request = lock_or_cancel(&self.requests, &[cancel])?;
-        if self.closing.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let order = self.orders[index];
-        let pass = {
-            let mut slot = self.pass.lock();
-            let current = slot.as_ref().filter(|pass| pass.reaches(order)).cloned();
-            match current {
-                Some(pass) => pass,
-                None => {
-                    if let Some(old) = slot.take() {
-                        old.halt();
+        let start = || {
+            let (volumes, budget, stop) = (self.volumes.clone(), self.budget, self.closing.child());
+            Pass::start("rar-pass", move |pass| {
+                let options = ArchiveReadOptions::new().with_max_total_output_bytes(budget).with_cancellation(&stop);
+                rars::extract_volumes_to_with_options(&volumes, options, |meta| {
+                    if !pass.begin(entry_name(&meta.name_lossy())) {
+                        return Err(rars::Error::Cancelled);
                     }
-                    let pass = Pass::start(self.volumes.clone(), self.budget, self.closing.child())?;
-                    *slot = Some(pass.clone());
-                    pass
-                }
-            }
+                    Ok(Box::new(pass.writer()) as Box<dyn Write>)
+                })
+                .map_err(rar_error)
+            })
         };
-        pass.read(order, name, cancel)
+        self.passes.read((0, self.orders[index]), name, cancel, || self.closing.is_cancelled(), start)
     }
 
     fn read_plain(&self, index: usize, cancel: &Cancel) -> Result<Vec<u8>> {
@@ -126,165 +111,13 @@ impl Rar {
     /// Stops every decode without waiting for one.
     pub(super) fn close(&self) {
         self.closing.cancel();
-        if let Some(pass) = self.pass.lock().take() {
-            pass.halt();
-        }
+        self.passes.close();
     }
 }
 
 impl Drop for Rar {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-/// One sequential decode of the whole archive, run by its own thread.
-struct Pass {
-    state: Mutex<PassState>,
-    /// Wakes the thread and the waiting request on every change.
-    wake: Condvar,
-    stop: ReadCancellation,
-}
-
-#[derive(Default)]
-struct PassState {
-    /// The member a request waits for, by order, and that request's token.
-    want: Option<(usize, Cancel)>,
-    /// How many members the pass has started; it is decoding `next - 1`.
-    next: usize,
-    /// The name of the member being decoded.
-    name: String,
-    /// Its bytes so far; `None` once a request took them.
-    data: Option<Vec<u8>>,
-    /// It holds more than `MAX_PAGE_BYTES`.
-    overflow: bool,
-    /// It is complete and verified.
-    finished: bool,
-    ended: bool,
-    error: Option<Error>,
-}
-
-impl PassState {
-    /// Whether a live request wants `member` or a later one.
-    fn wants(&self, member: usize) -> bool {
-        self.want.as_ref().is_some_and(|(want, cancel)| *want >= member && !cancel.is_cancelled())
-    }
-}
-
-impl Pass {
-    fn start(volumes: Arc<[rars::Archive]>, budget: u64, stop: ReadCancellation) -> Result<Arc<Pass>> {
-        let pass = Arc::new(Pass { state: Mutex::default(), wake: Condvar::new(), stop });
-        let runner = pass.clone();
-        thread::Builder::new().name("rar-pass".into()).spawn(move || runner.run(&volumes, budget))?;
-        Ok(pass)
-    }
-
-    fn run(self: Arc<Self>, volumes: &[rars::Archive], budget: u64) {
-        let options = ArchiveReadOptions::new().with_max_total_output_bytes(budget).with_cancellation(&self.stop);
-        let result = rars::extract_volumes_to_with_options(volumes, options, |meta| {
-            self.begin(entry_name(&meta.name_lossy()))?;
-            Ok(Box::new(PassWriter(self.clone())) as Box<dyn Write>)
-        });
-        let mut state = self.state.lock();
-        state.ended = true;
-        match result {
-            Ok(()) => state.finished = true,
-            Err(error) => state.error = Some(rar_error(error)),
-        }
-        self.wake.notify_all();
-    }
-
-    /// Finishes the member being decoded and starts the next one once a
-    /// request wants it.
-    fn begin(&self, name: String) -> rars::Result<()> {
-        let mut state = self.state.lock();
-        state.finished = true;
-        self.wake.notify_all();
-        while !state.wants(state.next) {
-            if self.stop.is_cancelled() {
-                return Err(rars::Error::Cancelled);
-            }
-            self.wake.wait(&mut state);
-        }
-        state.next += 1;
-        state.name = name;
-        state.data = Some(Vec::new());
-        state.overflow = false;
-        state.finished = false;
-        Ok(())
-    }
-
-    /// Whether the pass can still hand over member `order`.
-    fn reaches(&self, order: usize) -> bool {
-        let state = self.state.lock();
-        state.error.is_none() && if order + 1 == state.next { state.data.is_some() } else { order >= state.next && !state.ended }
-    }
-
-    fn read(&self, order: usize, name: &str, cancel: &Cancel) -> Result<Vec<u8>> {
-        let mut state = self.state.lock();
-        state.want = Some((order, cancel.clone()));
-        self.wake.notify_all();
-        let result = loop {
-            if state.finished
-                && state.next == order + 1
-                && let Some(data) = state.data.take()
-            {
-                break if state.name != name {
-                    Err(Error::Format(format!("RAR entry {order} is {:?}, want {name:?}", state.name)))
-                } else if state.overflow {
-                    Err(Error::Limit(format!("{name} exceeds {MAX_PAGE_BYTES} bytes")))
-                } else {
-                    Ok(data)
-                };
-            }
-            if let Some(error) = &state.error {
-                break Err(error.clone());
-            }
-            if state.ended {
-                break Err(Error::Format(format!("RAR entry {name} is missing")));
-            }
-            if cancel.is_cancelled() || self.stop.is_cancelled() {
-                break Err(Error::Cancelled);
-            }
-            self.wake.wait_for(&mut state, CANCEL_POLL);
-        };
-        state.want = None;
-        result
-    }
-
-    /// Stops the thread at its next write without waiting for it.
-    fn halt(&self) {
-        self.stop.cancel();
-        let _state = self.state.lock();
-        self.wake.notify_all();
-    }
-}
-
-/// Collects the member being decoded, and pauses the pass while no request
-/// wants it.
-struct PassWriter(Arc<Pass>);
-
-impl Write for PassWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let pass = &self.0;
-        let mut guard = pass.state.lock();
-        while !guard.wants(guard.next - 1) {
-            if pass.stop.is_cancelled() {
-                // Not `Interrupted`, which `write_all` would retry forever.
-                return Err(io::Error::other("RAR pass stopped"));
-            }
-            pass.wake.wait(&mut guard);
-        }
-        let state = &mut *guard;
-        match &mut state.data {
-            Some(data) if !state.overflow && data.len() + buf.len() <= MAX_PAGE_BYTES => data.extend_from_slice(buf),
-            _ => state.overflow = true,
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -295,11 +128,6 @@ fn rar_error(error: rars::Error) -> Error {
         _ if error.kind() == ErrorKind::ResourceLimit => Error::Limit(error.to_string()),
         _ => Error::Format(error.to_string()),
     }
-}
-
-/// Entry names use `/`, as RAR archives from Windows may not.
-fn entry_name(name: &str) -> String {
-    name.replace('\\', "/")
 }
 
 /// The volume after `path`: in part naming `name.part1.cbr` is followed by
@@ -321,6 +149,7 @@ fn next_volume(path: &Path, naming: VolumeNaming) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::super::tests::{assert_cancel_unblocks, fixture};
@@ -335,7 +164,7 @@ mod tests {
     }
 
     fn current_pass(rar: &Rar) -> Arc<Pass> {
-        rar.pass.lock().clone().unwrap()
+        rar.passes.current.lock().clone().unwrap().1
     }
 
     /// Every entry's bytes, read in order by a separate archive.
@@ -410,7 +239,7 @@ mod tests {
         read(&rar, &entries[1]).unwrap();
         let pass = current_pass(&rar);
         let rar = Arc::new(rar);
-        let request = rar.requests.lock(); // a request in the middle of a decode
+        let request = rar.passes.requests.lock(); // a request in the middle of a decode
         let closer = rar.clone();
         let closed = thread::spawn(move || closer.close());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -509,7 +338,7 @@ mod tests {
     fn cancelled_requests_do_not_wait_for_another_decode() {
         let (rar, entries) = open("solid.cbr");
         let rar = Arc::new(rar);
-        let decode = rar.requests.lock(); // another page in the middle of a slow decode
+        let decode = rar.passes.requests.lock(); // another page in the middle of a slow decode
         let (reader, entry) = (rar.clone(), entries[1].clone());
         assert_cancel_unblocks(move |cancel| reader.read(entry.index, &entry.name, cancel));
         drop(decode);

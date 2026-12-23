@@ -1,8 +1,11 @@
-//! ZIP and RAR comic archives.
+//! ZIP, RAR, 7z and tar comic archives.
 
 mod chapters;
 mod natsort;
+mod pass;
 mod rar;
+mod sevenz;
+mod tar;
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -33,29 +36,34 @@ enum Archive {
     /// `None` once the book closes.
     Zip(Mutex<Option<ZipArchive<BufReader<File>>>>),
     Rar(rar::Rar),
+    SevenZ(sevenz::SevenZ),
+    Tar(tar::Tar),
 }
 
-/// Opens `path` as a ZIP or RAR archive, told apart by signature. Comic
-/// archives come back as books; EPUB, DOCX and zipped FB2 come back as text
-/// formats. Returns `None` when the file is neither ZIP nor RAR, so `open`
+/// Opens `path` as a ZIP, RAR, 7z or tar archive, told apart by signature.
+/// Comic archives come back as books; EPUB, DOCX and zipped FB2 come back as
+/// text formats. Returns `None` when the file is none of these, so `open`
 /// can try other formats.
 pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
     let file_name = file_name(path);
-    let (archive, entries) = match zip_archive(File::open(path)?) {
-        Ok(zip) => {
-            let mut entries = Vec::new();
-            for (index, name) in zip.file_names().enumerate() {
-                let name = name.map_err(|e| Error::Format(format!("open {file_name}: {e}")))?;
-                if !name.ends_with('/') {
-                    entries.push(Entry { name: name.into_owned(), index });
-                }
+    let named = |e: Error| Error::Format(format!("open {file_name}: {e}"));
+    let (archive, entries) = if let Ok(zip) = zip_archive(File::open(path)?) {
+        let mut entries = Vec::new();
+        for (index, name) in zip.file_names().enumerate() {
+            let name = name.map_err(|e| Error::Format(format!("open {file_name}: {e}")))?;
+            if !name.ends_with('/') {
+                entries.push(Entry { name: name.into_owned(), index });
             }
-            (Archive::Zip(Mutex::new(Some(zip))), entries)
         }
-        Err(_) => match rar::Rar::open(path).map_err(|e| Error::Format(format!("open {file_name}: {e}")))? {
-            Some((rar, entries)) => (Archive::Rar(rar), entries),
-            None => return Ok(None),
-        },
+        (Archive::Zip(Mutex::new(Some(zip))), entries)
+    } else if let Some((rar, entries)) = rar::Rar::open(path).map_err(named)? {
+        (Archive::Rar(rar), entries)
+    } else if let Some((sevenz, entries)) = sevenz::SevenZ::open(path).map_err(named)? {
+        (Archive::SevenZ(sevenz), entries)
+    } else if let Some((tar, entries)) = tar::Tar::open(path).map_err(named)? {
+        (Archive::Tar(tar), entries)
+    } else {
+        return Ok(None);
     };
 
     // The contents win over the extension: an EPUB container, then DOCX, then
@@ -96,6 +104,11 @@ fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
+/// Entry names use `/`, as RAR and 7z archives from Windows may not.
+fn entry_name(name: &str) -> String {
+    name.replace('\\', "/")
+}
+
 /// The text after the last dot of the base name, or "".
 fn extension(name: &str) -> &str {
     base_name(name).rsplit_once('.').map_or("", |(_, ext)| ext)
@@ -125,6 +138,8 @@ impl Comic {
                 read_bounded(file, limit, cancel, &self.closed)?
             }
             Archive::Rar(rar) => rar.read(entry.index, &entry.name, cancel)?,
+            Archive::SevenZ(sevenz) => sevenz.read(entry.index, &entry.name, cancel)?,
+            Archive::Tar(tar) => tar.read(entry.index, limit, cancel, &self.closed)?,
         };
         if data.len() > limit {
             return Err(Error::Limit(format!("{} exceeds {limit} bytes", entry.name)));
@@ -209,6 +224,8 @@ impl Book for Comic {
         match &self.archive {
             Archive::Zip(zip) => *zip.lock() = None,
             Archive::Rar(rar) => rar.close(),
+            Archive::SevenZ(sevenz) => sevenz.close(),
+            Archive::Tar(tar) => tar.close(),
         }
     }
 }
@@ -372,25 +389,37 @@ mod tests {
     }
 
     #[test]
-    fn nested_zip_pages_come_in_natural_order() {
-        let book = open_book(&fixture("nested.cbz"));
-        assert_eq!(book.title(), "nested");
-        assert!(book.path().is_absolute());
-        assert_eq!(book.len(), 5);
-        let cancel = Cancel::new();
-        for i in 0..5u8 {
-            let pixels = book.page(i.into(), &cancel).unwrap();
-            assert_eq!(pixels.get_pixel(0, 0).0, [i * 40, 255 - i * 40, 128, 255], "page {i}");
+    fn nested_pages_come_in_natural_order_in_every_container() {
+        for name in ["nested.cbz", "nested.cb7", "nested.cbt"] {
+            let book = open_book(&fixture(name));
+            assert_eq!(book.title(), "nested");
+            assert!(book.path().is_absolute());
+            assert_eq!(book.len(), 5, "{name}");
+            let cancel = Cancel::new();
+            for i in 0..5u8 {
+                let pixels = book.page(i.into(), &cancel).unwrap();
+                assert_eq!(pixels.get_pixel(0, 0).0, [i * 40, 255 - i * 40, 128, 255], "{name} page {i}");
+            }
+            assert_eq!(book.kind(0), PageKind::Image);
+            assert_eq!(book.page_size(4, &cancel).unwrap(), (30, 40));
+            assert_eq!(book.encoded(0, &cancel).unwrap().mime, "image/png");
+            let chapters = book.chapters(&cancel).unwrap();
+            let chapters: Vec<(&str, usize)> = chapters.iter().map(|c| (c.title.as_str(), c.page)).collect();
+            assert_eq!(chapters, [("Opening", 0), ("Second act", 3)], "{name}");
+            assert!(book.page(5, &cancel).is_err());
+            book.close();
+            assert!(book.page(0, &cancel).unwrap_err().is_cancelled(), "{name}");
         }
-        assert_eq!(book.kind(0), PageKind::Image);
-        assert_eq!(book.page_size(4, &cancel).unwrap(), (30, 40));
-        assert_eq!(book.encoded(0, &cancel).unwrap().mime, "image/png");
-        let chapters = book.chapters(&cancel).unwrap();
-        let chapters: Vec<(&str, usize)> = chapters.iter().map(|c| (c.title.as_str(), c.page)).collect();
-        assert_eq!(chapters, [("Opening", 0), ("Second act", 3)]);
-        assert!(book.page(5, &cancel).is_err());
-        book.close();
-        assert!(book.page(0, &cancel).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn containers_go_by_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        for (fixture_name, renamed) in [("nested.cb7", "seven.cbz"), ("nested.cbt", "tape.cbr"), ("nested.cbz", "zip.cb7")] {
+            let path = dir.path().join(renamed);
+            std::fs::copy(fixture(fixture_name), &path).unwrap();
+            assert_eq!(open_book(&path).len(), 5, "{fixture_name} as {renamed}");
+        }
     }
 
     #[test]

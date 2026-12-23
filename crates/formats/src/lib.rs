@@ -1,7 +1,7 @@
-//! Book formats: comic archives (ZIP and RAR), and PDF and DJVU pages that
-//! poppler and djvulibre draw. `open` tells formats apart by their signature,
-//! not the file extension, and names text books (EPUB, FB2, DOCX, DOC) for
-//! the text crate to read.
+//! Book formats: comic archives (ZIP, RAR, 7z and tar), and PDF and DJVU
+//! pages that poppler and djvulibre draw. `open` tells formats apart by their
+//! signature, not the file extension, and names text books (EPUB, FB2, DOCX,
+//! DOC) for the text crate to read.
 
 mod comic;
 mod rendered;
@@ -57,8 +57,8 @@ impl fmt::Debug for Opened {
 const OLE2: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 
 /// Opens the book at `path`. PDF, DJVU and DOC go by their signatures, then
-/// ZIP and RAR archives, then FB2 as XML, then a PDF signature behind leading
-/// junk.
+/// ZIP, RAR, 7z and tar archives, then FB2 as XML, then a PDF signature behind
+/// leading junk.
 pub fn open(path: &Path) -> Result<Opened> {
     let path = std::path::absolute(path)?;
     let name = file_name(&path);

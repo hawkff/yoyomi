@@ -21,7 +21,7 @@ use crate::search;
 const TIPS: &str = "j/k page e in-browser s spread R rotate tab chapters  ? help  q quit ";
 
 const HELP: &str = "\
-yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)
+yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)
 Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon needs images).
 
   j / k          next / prev page or spread (webtoon: one viewport; 2j for two)
@@ -624,7 +624,7 @@ pub(crate) mod tests {
         keys(&mut app, "?");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..40).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
+        assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
         assert!(rows[36].starts_with("Q              forget the positions"), "{rows:#?}");
         assert!(rows.contains(&"+ / -          zoom in / out (webtoon, theater: longer / shorter glide)".to_owned()), "{rows:#?}");
         assert!(rows.contains(&"[ / ]          theater: narrower / wider pages".to_owned()), "{rows:#?}");
@@ -632,7 +632,7 @@ pub(crate) mod tests {
 
         app.rows = 24;
         let (buf, _) = render(&app);
-        assert_eq!(row(&buf, 0).trim(), "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)");
+        assert_eq!(row(&buf, 0).trim(), "yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)");
         assert_eq!(row(&buf, 23).trim(), "page 1 of 2 · any key for the next");
         keys(&mut app, " ");
         let (buf, _) = render(&app);

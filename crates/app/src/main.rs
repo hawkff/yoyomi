@@ -54,8 +54,9 @@ usage:
   yy -c book [book ...]       check books and exit
   yy                          start empty; press o to open a file
 
-formats: .cbz/.zip, .cbr/.rar, .epub, .fb2/.fb2.zip, .docx (built in);
-         .pdf (poppler), .djvu (djvulibre), .doc (antiword);
+formats: .cbz/.zip, .cbr/.rar, .cb7/.7z, .cbt/.tar, .epub, .fb2/.fb2.zip,
+         .docx (built in); .pdf (poppler), .djvu (djvulibre), .doc (antiword);
+         pages in JPEG, PNG, GIF, WebP, BMP, AVIF or JPEG XL;
          the format is detected by signature
 
 flags:
