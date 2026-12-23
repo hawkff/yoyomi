@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextLayer, decode};
+use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextLayer, decode, encode_png};
 
 use self::encoded::EncodedPages;
 use self::text::TextLayers;
@@ -106,7 +106,7 @@ impl RenderedBook {
             Some(pixels) => pixels.clone(),
             None => self.page(page, cancel)?,
         };
-        let png = encoded::png(&pixels)?;
+        let png = encode_png(&pixels)?;
         pages.insert(page, png.clone());
         Ok(png)
     }

@@ -437,6 +437,24 @@ fn opaque_pictures_come_as_stored() {
 }
 
 #[test]
+fn avif_and_jpeg_xl_pictures_show() {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/pictures");
+    let (avif, jxl) = (std::fs::read(testdata.join("quadrants.avif")).unwrap(), std::fs::read(testdata.join("quadrants-rotated.jxl")).unwrap());
+    let pictures = [("q.avif", "image/avif", avif.clone()), ("q.jxl", "image/jxl", jxl)];
+    let book = epub_with_pictures(r#"<img src="../images/q.avif"/><img src="../images/q.jxl"/>"#, &pictures).unwrap();
+    assert_eq!(book.page(0, &cancel()).unwrap().dimensions(), (16, 8));
+    let encoded = book.encoded(0, &cancel()).unwrap();
+    assert_eq!((&*encoded.bytes, encoded.mime), (avif.as_slice(), "image/avif"));
+    // Most browsers show no JPEG XL, so the picture goes to them as PNG.
+    let pixels = book.page(1, &cancel()).unwrap();
+    assert_eq!(pixels.dimensions(), (8, 16), "turned by its orientation");
+    for encoded in [book.encoded(1, &cancel()).unwrap(), book.encoded_from(1, &pixels, &cancel()).unwrap()] {
+        assert_eq!(encoded.mime, "image/png");
+        assert_eq!(yoyomi_core::decode(&encoded.bytes, &cancel()).unwrap().dimensions(), (8, 16));
+    }
+}
+
+#[test]
 fn pre_keeps_aligned_columns() {
     let mut entries = epub_fixture();
     replace(&mut entries, "OPS/text/z.xhtml", "<p>Second paragraph.</p>", "<pre>name   size\nab     1\tx</pre>");
@@ -895,6 +913,22 @@ fn docx_picture_groups_give_each_picture_a_page() {
     let book = open_docx(&entries);
     assert_eq!(book.len(), 2);
     assert_eq!((book.image_name(0), book.image_name(1)), (Some("word/media/image1.png"), Some("word/media/image2.png")));
+}
+
+#[test]
+fn docx_and_fb2_take_avif_and_jpeg_xl_pictures() {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/pictures");
+    let (avif, jxl) = (std::fs::read(testdata.join("quadrants.avif")).unwrap(), std::fs::read(testdata.join("quadrants-rotated.jxl")).unwrap());
+    let mut entries = docx_fixture();
+    replace(&mut entries, "word/_rels/document.xml.rels", "media/image1.png", "media/image1.avif");
+    entries.push(entry("word/media/image1.avif", &avif));
+    let book = open_docx(&entries);
+    assert_eq!(book.image_name(1), Some("word/media/image1.avif"));
+    assert_eq!(book.encoded(1, &cancel()).unwrap().mime, "image/avif");
+    let cover = format!(r#"content-type="image/png">{}"#, STANDARD.encode(png()));
+    let fb2 = fb2_fixture().replacen(&cover, &format!(r#"content-type="image/jxl">{}"#, STANDARD.encode(&jxl)), 1);
+    let book = fb2::open(fb2.as_bytes(), Path::new("/books/book.fb2")).unwrap();
+    assert_eq!(book.page(0, &cancel()).unwrap().dimensions(), (8, 16));
 }
 
 #[test]

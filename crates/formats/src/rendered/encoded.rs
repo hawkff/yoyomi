@@ -1,11 +1,9 @@
-//! PNG copies of PPM pages for the browser reader, which cannot show the
+//! The PNG copies of PPM pages for the browser reader, which cannot show the
 //! PPM that pdftoppm and ddjvu print or that a comic archive holds.
 
 use std::collections::VecDeque;
 
-use yoyomi_core::image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use yoyomi_core::image::{ExtendedColorType, ImageEncoder};
-use yoyomi_core::{Encoded, MAX_PAGE_BYTES, Result, RgbaImage};
+use yoyomi_core::{Encoded, MAX_PAGE_BYTES};
 
 /// How many converted pages one book keeps.
 const CACHED_PAGES: usize = 8;
@@ -33,18 +31,6 @@ impl EncodedPages {
             self.bytes -= evicted.bytes.len();
         }
     }
-}
-
-/// Encodes `pixels` as a PNG, favoring speed over size.
-pub(crate) fn png(pixels: &RgbaImage) -> Result<Encoded> {
-    let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive).write_image(
-        pixels.as_raw(),
-        pixels.width(),
-        pixels.height(),
-        ExtendedColorType::Rgba8,
-    )?;
-    Ok(Encoded { bytes: out.into(), mime: "image/png" })
 }
 
 #[cfg(test)]

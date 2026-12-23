@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, check_size, decode, decoded_size, image};
+use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, browser_encoded, decode, decoded_size};
 use zip::ZipArchive;
 
-use crate::rendered::encoded::png;
 use crate::{Opened, TextFormat, file_name, is_hidden, lock_or_cancel, zip_archive};
 
-const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "jxl"];
 
 /// The most bytes ComicInfo.xml may take.
 const MAX_METADATA_BYTES: usize = 1 << 20;
@@ -197,15 +196,12 @@ impl Book for Comic {
     }
 
     fn encoded(&self, page: usize, cancel: &Cancel) -> Result<Encoded> {
-        let bytes = self.page_bytes(page, cancel)?;
-        let (width, height) = decoded_size(&bytes)?;
-        check_size(width, height)?;
-        let format = image::guess_format(&bytes)?;
-        // Browsers cannot show PPM.
-        if format == image::ImageFormat::Pnm {
-            return png(&decode(&bytes, cancel)?);
-        }
-        Ok(Encoded { bytes: bytes.into(), mime: format.to_mime_type() })
+        browser_encoded(self.page_bytes(page, cancel)?.into(), None, cancel)
+    }
+
+    /// Spares the second decode of a page the browser gets as PNG.
+    fn encoded_from(&self, page: usize, pixels: &Pixels, cancel: &Cancel) -> Result<Encoded> {
+        browser_encoded(self.page_bytes(page, cancel)?.into(), Some(pixels), cancel)
     }
 
     fn close(&self) {
@@ -225,7 +221,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use yoyomi_core::image::{ImageFormat, RgbaImage};
+    use yoyomi_core::image::{self, ImageFormat, RgbaImage};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
@@ -395,6 +391,24 @@ mod tests {
         assert!(book.page(5, &cancel).is_err());
         book.close();
         assert!(book.page(0, &cancel).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn avif_and_jpeg_xl_pages_reach_the_browser() {
+        let (avif, jxl) =
+            (std::fs::read(fixture("pictures/quadrants.avif")).unwrap(), std::fs::read(fixture("pictures/quadrants-rotated.jxl")).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let book = open_book(&write_zip(dir.path(), "modern.cbz", &[("1.avif", &avif), ("2.JXL", &jxl)]));
+        let cancel = Cancel::new();
+        assert_eq!(book.len(), 2);
+        assert_eq!(book.page_size(1, &cancel).unwrap(), (8, 16));
+        let encoded = book.encoded(0, &cancel).unwrap();
+        assert_eq!((&*encoded.bytes, encoded.mime), (avif.as_slice(), "image/avif"));
+        let pixels = book.page(1, &cancel).unwrap();
+        for encoded in [book.encoded(1, &cancel).unwrap(), book.encoded_from(1, &pixels, &cancel).unwrap()] {
+            assert_eq!(encoded.mime, "image/png");
+            assert_eq!(decode(&encoded.bytes, &cancel).unwrap(), *pixels);
+        }
     }
 
     #[test]
