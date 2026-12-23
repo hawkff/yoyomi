@@ -14,6 +14,9 @@ use crate::path::{clean, link_target, resolve};
 use crate::xml::{Node, OPS};
 
 const MAX_ENTRIES: usize = 10_000;
+/// How many bytes of documents wait parsed for their layout. A tree can take
+/// over forty times its source.
+const PARSE_AHEAD_BYTES: usize = 1 << 20;
 const CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const OPF: &str = "http://www.idpf.org/2007/opf";
 const NCX_MEDIA: &str = "application/x-dtbncx+xml";
@@ -90,14 +93,10 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
     }
 
     let mut layout = Layout::new()?;
-    // Parsed before the layout, so all cores shape the text of small documents together.
-    let mut docs = VecDeque::new();
     let spine = || opf.child("spine").children.iter().filter(|r| r.name.local == "itemref");
-    for Item { name, .. } in spine().filter_map(|r| manifest.get(r.attr("idref"))).filter(|item| is_document(item)) {
-        let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
-        layout.foresee(&mut pkg, name, &doc, &resources);
-        docs.push_back(doc);
-    }
+    // Documents parse ahead of the layout, so all cores shape the text of small ones together.
+    let mut coming = spine().filter_map(|r| manifest.get(r.attr("idref"))).filter(|item| is_document(item));
+    let (mut parsed, mut parsed_bytes) = (VecDeque::new(), 0);
     let mut linear = false;
     for itemref in spine() {
         let item = manifest
@@ -113,7 +112,17 @@ pub(crate) fn open(path: &Path) -> Result<TextBook> {
         layout.anchor(name, first);
         match media.as_str() {
             _ if is_document(item) => {
-                let doc = docs.pop_front().expect("every document was parsed above");
+                while parsed_bytes < PARSE_AHEAD_BYTES
+                    && let Some(Item { name, .. }) = coming.next()
+                {
+                    let used = pkg.used;
+                    let doc = pkg.document(name, MAX_EPUB_DOCUMENT_BYTES)?;
+                    layout.foresee(&mut pkg, name, &doc, &resources);
+                    parsed_bytes += pkg.used - used;
+                    parsed.push_back((doc, pkg.used - used));
+                }
+                let (doc, bytes) = parsed.pop_front().expect("this document is parsed by now");
+                parsed_bytes -= bytes;
                 layout.document(&mut pkg, name, &doc, &resources).map_err(|e| invalid(format!("EPUB {name}: {e}")))?;
             }
             media if media.starts_with("image/") => layout.add_image(&mut pkg, name, &resources)?,

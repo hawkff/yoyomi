@@ -2242,6 +2242,9 @@ pub(crate) mod tests {
         assert!(app.panes[0].opening.is_none() && app.panes[0].reader.is_none());
         assert_eq!(app.title(0), "missing.cbz");
         assert!(app.body_errors(0)[0].contains("missing.cbz"), "{:?}", app.body_errors(0));
+        app.open_in(0, Path::new("/nonexistent/missing.cbz"), None);
+        app.on_event(Event::Opened { request: app.requests, book: Err("open missing.cbz: not found".into()) });
+        assert_eq!(app.body_errors(0), ["open missing.cbz: not found"]);
 
         let mut app = reader(4);
         app.apply(shown(Vec::new(), vec!["page 1: corrupt".into()]));

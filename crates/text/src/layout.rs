@@ -34,6 +34,9 @@ const MAX_TOKENS: usize = 200_000;
 /// How many bytes of text get shaped ahead at a time, so a document past the
 /// page limit fails before all of it is shaped.
 const AHEAD_BYTES: usize = 256 << 10;
+/// The most paragraphs one look ahead collects, more than most books have.
+/// It meets no page limit, and markup makes a paragraph from one byte.
+const MAX_AHEAD: usize = 1 << 17;
 /// The most threads that shape text.
 const MAX_SHAPERS: usize = 8;
 /// The most bytes and XML tokens of one FB2, DOCX or DOC document.
@@ -422,8 +425,12 @@ impl Layout {
     /// Notes the paragraphs of `doc`, which `document` lays out later, so all
     /// cores can shape them. Documents come in the order of their layout.
     pub fn foresee(&mut self, pkg: &mut Package, name: &str, doc: &Node, resources: &HashMap<String, String>) {
+        if self.ahead.len() >= MAX_AHEAD {
+            return;
+        }
         let mut scout = Layout { scouting: true, ..Layout::default() };
-        // A document that fails here fails again, and reports, in `document`.
+        // A broken document fails again, and reports, in `document`. Past
+        // `MAX_AHEAD`, `lines_of` shapes the rest one by one.
         let _ = scout.document(pkg, name, doc, resources);
         self.ahead.append(&mut scout.ahead);
     }
@@ -462,7 +469,7 @@ impl Layout {
     /// The lines of paragraph `p`: shaped ahead when it is the one foreseen,
     /// else shaped now.
     fn lines_of(&mut self, p: &Shapable) -> Result<Vec<Shaped>> {
-        if self.shaped.is_empty() {
+        if self.shaped.is_empty() && !self.ahead.is_empty() {
             self.shape_ahead()?;
         }
         match self.shaped.pop_front() {
@@ -641,6 +648,9 @@ impl Layout {
         }
         let shapable = Shapable { text: p.string(), emphasis: std::mem::take(&mut p.emphasis), heading };
         if self.scouting {
+            if self.ahead.len() >= MAX_AHEAD {
+                return Err(Error::Limit("too many paragraphs to shape ahead".to_owned()));
+            }
             self.ahead.push_back(shapable);
             return Ok(());
         }
@@ -1113,6 +1123,26 @@ mod tests {
             format!("{:?} {:?} {anchors:?}", l.pages, l.chapters)
         });
         assert!(plain == ahead && plain == wrong, "shaping ahead changed the layout");
+    }
+
+    #[test]
+    fn looking_ahead_stops_at_its_cap() {
+        let source = format!("<html xmlns=\"{XHTML}\"><body><pre>a{}b</pre></body></html>", "\n".repeat(MAX_AHEAD + 100));
+        let doc = xml::parse(source.as_bytes(), MAX_TOKENS).unwrap();
+        let (mut l, mut pkg) = (Layout::new().unwrap(), Package::default());
+        l.foresee(&mut pkg, "a", &doc, &HashMap::new());
+        l.foresee(&mut pkg, "a", &doc, &HashMap::new());
+        assert_eq!(l.ahead.len(), MAX_AHEAD);
+        // The text past the cap still lays out.
+        l.ahead.drain(..MAX_AHEAD - 2);
+        l.document(
+            &mut pkg,
+            "a",
+            &xml::parse(format!("<html xmlns=\"{XHTML}\"><body><pre>\n\n\n\nend</pre></body></html>").as_bytes(), MAX_TOKENS).unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(l.lines.last().map(|line| line.text.as_str()), Some("end"));
     }
 
     #[test]
