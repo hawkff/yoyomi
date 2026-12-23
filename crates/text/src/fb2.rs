@@ -9,11 +9,10 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use yoyomi_core::Result;
+use yoyomi_formats::{file_name, zip_archive};
 
 use crate::book::TextBook;
-use crate::layout::{
-    DEPTH_ATTR, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_TOKENS, Package, Resource, Source, file_name, invalid, layout_body, read_bounded, zip_archive,
-};
+use crate::layout::{DEPTH_ATTR, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_TOKENS, Package, Resource, Source, invalid, layout_body, read_bounded};
 use crate::xml::{self, Node, XHTML};
 
 pub(crate) fn open_file(path: &Path) -> Result<TextBook> {

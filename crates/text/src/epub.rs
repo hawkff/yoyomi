@@ -6,9 +6,10 @@ use std::fs::File;
 use std::path::Path;
 
 use yoyomi_core::{Chapter, Error, Result};
+use yoyomi_formats::{is_hidden, zip_archive};
 
 use crate::book::TextBook;
-use crate::layout::{Layout, MAX_EPUB_DOCUMENT_BYTES, MAX_METADATA_BYTES, Package, Resource, Source, invalid, zip_archive};
+use crate::layout::{Layout, MAX_EPUB_DOCUMENT_BYTES, MAX_METADATA_BYTES, Package, Resource, Source, invalid};
 use crate::path::{clean, link_target, resolve};
 use crate::xml::{Node, OPS};
 
@@ -22,11 +23,6 @@ const NCX_MEDIA: &str = "application/x-dtbncx+xml";
 struct Item {
     name: String,
     media: String,
-}
-
-/// Junk entries: AppleDouble forks, hidden files and `__MACOSX` folders.
-fn is_hidden(name: &str) -> bool {
-    name.contains("__MACOSX/") || name.rsplit('/').next().is_some_and(|base| base.starts_with('.'))
 }
 
 pub(crate) fn open(path: &Path) -> Result<TextBook> {

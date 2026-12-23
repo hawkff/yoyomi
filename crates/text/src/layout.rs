@@ -37,25 +37,8 @@ pub(crate) const MAX_DOCUMENT_TOKENS: usize = 2_000_000;
 /// outline depth.
 pub(crate) const DEPTH_ATTR: &str = "data-yoyomi-depth";
 
-/// The read buffer under a ZIP archive. On a share without a page cache
-/// every read that reaches the file is a network round trip, and the zip
-/// crate reads the central directory one field at a time. Through 1 MiB the
-/// directory of a large archive arrives in one or two round trips, and a
-/// picture in about one per MiB.
-const ZIP_BUFFER_BYTES: usize = 1 << 20;
-
-/// Reads the directory of the ZIP archive in `reader` through the buffer.
-pub(crate) fn zip_archive<R: Read + Seek>(reader: R) -> zip::result::ZipResult<ZipArchive<BufReader<R>>> {
-    ZipArchive::new(BufReader::with_capacity(ZIP_BUFFER_BYTES, reader))
-}
-
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Format(message.into())
-}
-
-/// The file name of `path`, which errors name the book by.
-pub(crate) fn file_name(path: &std::path::Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// Where a file of the book is.
