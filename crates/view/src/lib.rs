@@ -12,7 +12,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use pager::{PageRequest, Pager};
+pub use pager::{PageRequest, Pager, turn};
 pub use resident::{Lease, Resident};
 pub use strip::{Strip, StripPosition, StripRequest};
 use yoyomi_core::{Scene, Upload};

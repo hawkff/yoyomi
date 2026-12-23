@@ -495,7 +495,7 @@ fn render(book: &PageCache, renderer: &dyn Renderer, claim: &mut Claim, key: &Fr
 
 /// The page a turn by `delta` from `page` leads to: a spread moves two pages,
 /// and past the end it stops on the last pair rather than a lone last page.
-fn turn(page: usize, delta: isize, spread: bool, len: usize) -> usize {
+pub fn turn(page: usize, delta: isize, spread: bool, len: usize) -> usize {
     let last = len.saturating_sub(1) as isize;
     let page = page as isize;
     let step = if spread { 2 } else { 1 };
