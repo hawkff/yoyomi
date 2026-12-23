@@ -18,21 +18,24 @@ pub(crate) fn update(path: &Path, apply: impl FnOnce(&[u8]) -> Result<Vec<u8>>) 
 
 fn update_then_sync(path: &Path, apply: impl FnOnce(&[u8]) -> Result<Vec<u8>>, sync: fn(&Path) -> io::Result<()>) -> Result<()> {
     fs::create_dir_all(parent(path))?;
+    // The rename replaces the file a symlink names, as dotfile managers
+    // leave, so the link and the file behind it stay one. The lock sits next
+    // to that file, so every link to it takes the same one.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let lock = owner_only().create(true).write(true).truncate(false).open(with_suffix(path, ".lock"))?;
     // Closing the file when it drops releases the lock.
     lock.lock()?;
-    // The rename replaces the file a symlink names, as dotfile managers
-    // leave, so the link and the file behind it stay one.
-    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
     let data = apply(&data)?;
-    // Only the lock holder writes this name, so it needs no random part.
+    // Only the lock holder writes this name, so it needs no random part. One
+    // left behind goes first: it may be a link, or readable by others.
     let temp = with_suffix(path, ".tmp");
-    let written = owner_only().create(true).write(true).truncate(true).open(&temp).and_then(|mut file| {
+    let _ = fs::remove_file(&temp);
+    let written = owner_only().create_new(true).write(true).open(&temp).and_then(|mut file| {
         file.write_all(&data)?;
         file.sync_all()?;
         fs::rename(&temp, path)
@@ -237,10 +240,13 @@ mod tests {
         }
         fs::write(&target, "old").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        let stale = with_suffix(&target, ".tmp");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &stale).unwrap();
         update(&link, |data| if data == b"old" { Ok(b"new".to_vec()) } else { Err(Error::Format("not the linked file".into())) }).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link with a file");
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert!(!with_suffix(&target, ".lock").exists(), "the lock left the config directory");
+        assert!(with_suffix(&target, ".lock").exists() && !with_suffix(&link, ".lock").exists(), "each link to the file has a lock of its own");
+        assert!(!dir.path().join("elsewhere").exists(), "the save wrote through a link left at its temporary name");
     }
 
     #[cfg(unix)]

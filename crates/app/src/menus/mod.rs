@@ -305,13 +305,20 @@ fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
     // The greedy match from each start where the query begins. A start that
     // cannot finish, or that alone scores worse than the best, ends the search.
     let mut best: Option<usize> = None;
-    for first in (0..text.len()).filter(|&i| text[i] == head) {
+    // Where each character of the query matched last. A later start matches
+    // no earlier, so every one of them passes over the text once.
+    let mut at = vec![0; query.len()];
+    'starts: for first in (0..text.len()).filter(|&i| text[i] == head) {
         if best.is_some_and(|best| first >= best) {
             break;
         }
-        let next = |at: usize, want: &char| Some(at + 1 + text[at + 1..].iter().position(|c| c == want)?);
-        let Some(last) = query[1..].iter().try_fold(first, next) else { break };
-        let score = (last - first + 1 - query.len()) * 4 + first;
+        at[0] = first;
+        for i in 1..query.len() {
+            at[i] = at[i].max(at[i - 1] + 1);
+            let Some(ahead) = text[at[i]..].iter().position(|&c| c == query[i]) else { break 'starts };
+            at[i] += ahead;
+        }
+        let score = (at[query.len() - 1] - first + 1 - query.len()) * 4 + first;
         best = Some(best.map_or(score, |best| best.min(score)));
     }
     best
@@ -345,6 +352,9 @@ mod tests {
         assert_eq!(fuzzy_score("lt", "last"), Some(8));
         assert_eq!(fuzzy_score("ab", "ba"), None);
         assert_eq!(fuzzy_score("ep", "Chapter: Epilogue"), Some(9), "the most compact match, not the first");
+        assert_eq!(fuzzy_score("abc", "a b abxc a_bc abc"), Some(8));
+        let long = 1 << 20;
+        assert_eq!(fuzzy_score("ab", &("a".repeat(long) + "b")), Some(long - 1), "a long label takes one pass");
         let items =
             ["alpha beta", "abc", "xab"].map(|label| Item { label: label.into(), detail: String::new(), page: 0, book: None, name: String::new() });
         let mut menu = Menu::new(Kind::Chapters, String::new(), items.to_vec(), 0);

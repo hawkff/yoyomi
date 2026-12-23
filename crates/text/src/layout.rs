@@ -34,7 +34,7 @@ const MAX_TOKENS: usize = 200_000;
 /// How many bytes of text get shaped ahead at a time, so a document past the
 /// page limit fails before all of it is shaped.
 const AHEAD_BYTES: usize = 256 << 10;
-/// The most paragraphs one look ahead collects, more than most books have.
+/// The most paragraphs that wait to be shaped, more than most books have.
 /// It meets no page limit, and markup makes a paragraph from one byte.
 const MAX_AHEAD: usize = 1 << 17;
 /// The most threads that shape text.
@@ -425,14 +425,11 @@ impl Layout {
     /// Notes the paragraphs of `doc`, which `document` lays out later, so all
     /// cores can shape them. Documents come in the order of their layout.
     pub fn foresee(&mut self, pkg: &mut Package, name: &str, doc: &Node, resources: &HashMap<String, String>) {
-        if self.ahead.len() >= MAX_AHEAD {
-            return;
-        }
-        let mut scout = Layout { scouting: true, ..Layout::default() };
+        let mut scout = Layout { scouting: true, ahead: std::mem::take(&mut self.ahead), ..Layout::default() };
         // A broken document fails again, and reports, in `document`. Past
         // `MAX_AHEAD`, `lines_of` shapes the rest one by one.
         let _ = scout.document(pkg, name, doc, resources);
-        self.ahead.append(&mut scout.ahead);
+        self.ahead = scout.ahead;
     }
 
     /// Shapes the next `AHEAD_BYTES` of the paragraphs to come on all cores.
@@ -458,8 +455,13 @@ impl Layout {
             }
         };
         let mut lines: Vec<_> = thread::scope(|scope| {
-            let threads: Vec<_> = self.fonts.iter_mut().take(shapers).map(|fonts| scope.spawn(move || shape_some(fonts))).collect();
-            threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+            let (own, others) = self.fonts.split_first_mut().expect("a layout holds fonts");
+            // This thread shapes whatever threads the system refuses would have.
+            let spawn = |fonts| thread::Builder::new().spawn_scoped(scope, move || shape_some(fonts)).ok();
+            let threads: Vec<_> = others.iter_mut().take(shapers - 1).filter_map(spawn).collect();
+            let mut lines = shape_some(own);
+            lines.extend(threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
+            lines
         });
         lines.sort_unstable_by_key(|&(i, _)| i);
         self.shaped = batch.into_iter().zip(lines.into_iter().map(|(_, lines)| lines)).collect();
@@ -1131,6 +1133,7 @@ mod tests {
         let doc = xml::parse(source.as_bytes(), MAX_TOKENS).unwrap();
         let (mut l, mut pkg) = (Layout::new().unwrap(), Package::default());
         l.foresee(&mut pkg, "a", &doc, &HashMap::new());
+        l.ahead.truncate(MAX_AHEAD / 2);
         l.foresee(&mut pkg, "a", &doc, &HashMap::new());
         assert_eq!(l.ahead.len(), MAX_AHEAD);
         // The text past the cap still lays out.
