@@ -526,12 +526,11 @@ pub(crate) mod tests {
     use yoyomi_core::CellSize;
     use yoyomi_core::ImageIds;
     use yoyomi_render::{HalfBlock, Kitty, Sixel};
-    use yoyomi_state::Positions;
-    use yoyomi_view::{Resident, Shown, Update};
+    use yoyomi_view::{Resident, Update};
 
     use super::*;
     use crate::app::Event;
-    use crate::app::tests::{app_with, deliver, fake, keys, reader, shown};
+    use crate::app::tests::{app_on, app_with, deliver, fake, keys, reader, shown};
     use crate::select::tests::TextBook;
 
     fn open(app: &mut App) {
@@ -575,6 +574,13 @@ pub(crate) mod tests {
 
     fn row(buf: &Buffer, y: u16) -> String {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// A terminal of `cols` x `rows` cells that keeps what it is sent.
+    pub(crate) fn recording(cols: u16, rows: u16) -> (Terminal<CrosstermBackend<Recorder>>, Recorder) {
+        let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, cols, rows)) };
+        let written = Recorder::default();
+        (Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap(), written)
     }
 
     pub(crate) fn render(app: &App) -> (Buffer, usize) {
@@ -836,9 +842,7 @@ pub(crate) mod tests {
         let kitty = Layer::KittyRows { id: ImageId(7), cols: 1, src_row: 0, rows: 1, at: At { col: 0, row: 3 } };
         let sixel = Layer::Sixel { data: b"<sixel>".as_slice().into(), grid: Grid::new(2, 1), at: At { col: 4, row: 2 } };
         app.apply(shown(vec![text, kitty, sixel], Vec::new()));
-        let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 6)) };
-        let written = Recorder::default();
-        let mut terminal = Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+        let (mut terminal, written) = recording(20, 6);
         write_frame(&mut terminal, &mut app).unwrap();
         let out = written.text();
         let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{needle:?} missing from {out:?}"));
@@ -865,18 +869,13 @@ pub(crate) mod tests {
     #[test]
     fn under_tmux_a_frame_sends_the_images_it_draws_anew() {
         for tmux in [true, false] {
-            let (events, _) = crossbeam_channel::unbounded();
-            let (view_events, _) = crossbeam_channel::unbounded();
             let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), tmux));
-            let renderer = Arc::new(Kitty::new(CellSize::FALLBACK, false));
-            let mut app = App::new(renderer, yoyomi_render::Terminal::default(), resident, Positions::load_from(None), events, view_events, (20, 6));
+            let (mut app, _, _) = app_on(Arc::new(Kitty::new(CellSize::FALLBACK, false)), resident, (20, 6));
             open(&mut app);
             let kitty = Layer::KittyRows { id: ImageId(7), cols: 2, src_row: 0, rows: 1, at: At::default() };
             let upload = |bytes: &str| Upload { id: ImageId(7), bytes: bytes.as_bytes().into() };
             let with = |upload: &Upload| Update { uploads: vec![upload.clone()], ..shown(vec![kitty.clone()], Vec::new()) };
-            let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 6)) };
-            let written = Recorder::default();
-            let mut terminal = Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+            let (mut terminal, written) = recording(20, 6);
 
             let one = upload("<one>");
             app.apply(with(&one));
@@ -912,14 +911,9 @@ pub(crate) mod tests {
         }
 
         // Under tmux other renderers send no passthrough.
-        let (events, _) = crossbeam_channel::unbounded();
-        let (view_events, _) = crossbeam_channel::unbounded();
         let resident = Arc::new(Resident::new(ImageIds::with_base(0x100), true));
-        let renderer = Arc::new(HalfBlock::new(CellSize::FALLBACK));
-        let mut app = App::new(renderer, yoyomi_render::Terminal::default(), resident, Positions::load_from(None), events, view_events, (20, 6));
-        let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 6)) };
-        let written = Recorder::default();
-        let mut terminal = Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+        let (mut app, _, _) = app_on(Arc::new(HalfBlock::new(CellSize::FALLBACK)), resident, (20, 6));
+        let (mut terminal, written) = recording(20, 6);
         assert!(write(&mut terminal, &written, &mut app).starts_with("\x1b[?2026h"));
     }
 
@@ -943,9 +937,7 @@ pub(crate) mod tests {
         // slice 8 goes on from half of row 2, 20 pixels from the left: half
         // of column 2.
         app.apply(shown(vec![slice(7, 0, 5, 40, 0, 0), slice(8, 20, 0, 30, 2, 8), text.clone()], Vec::new()));
-        let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 8)) };
-        let written = Recorder::default();
-        let mut terminal = Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+        let (mut terminal, written) = recording(20, 8);
         let out = write(&mut terminal, &written, &mut app);
         let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{needle:?} missing from {out:?}"));
         let seven = "\x1b7\x1b[2;1H\x1b_Ga=p,i=7,p=1,x=0,y=5,w=160,h=40,X=0,Y=0,C=1,q=2\x1b\\\x1b8";
@@ -987,9 +979,7 @@ pub(crate) mod tests {
         open(&mut app);
         let sixel = |data: &str, grid, col| Layer::Sixel { data: data.as_bytes().into(), grid, at: At { col, row: 0 } };
         app.apply(shown(vec![sixel("<left>", Grid::new(4, 2), 0), sixel("<right>", Grid::new(4, 2), 4)], Vec::new()));
-        let options = TerminalOptions { viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 8)) };
-        let written = Recorder::default();
-        let mut terminal = Terminal::with_options(CrosstermBackend::new(written.clone()), options).unwrap();
+        let (mut terminal, written) = recording(20, 8);
         write_frame(&mut terminal, &mut app).unwrap();
         // A key that redraws, such as `t`, paints the spread once more.
         app.sixel_fresh = true;
@@ -997,19 +987,15 @@ pub(crate) mod tests {
 
         // One 3x1 image replaces the spread: both rows of the old 8x2
         // rectangle go out blank before the new image paints.
-        let before = written.text().len();
         app.apply(shown(vec![sixel("<one>", Grid::new(3, 1), 0)], Vec::new()));
-        write_frame(&mut terminal, &mut app).unwrap();
-        let out = written.text()[before..].to_owned();
+        let out = write(&mut terminal, &written, &mut app);
         assert!(out.contains("\x1b[2;1H        ") && out.contains("\x1b[3;1H        "), "{out:?}");
         assert!(out.contains("\x1b[2;1H<one>"), "{out:?}");
 
         // Once no image is left, its cells go out blank as well.
-        let before = written.text().len();
         let text = Layer::Text { lines: vec!["x".to_owned()].into(), at: At { col: 8, row: 0 } };
         app.apply(shown(vec![text], Vec::new()));
-        write_frame(&mut terminal, &mut app).unwrap();
-        let out = written.text()[before..].to_owned();
+        let out = write(&mut terminal, &written, &mut app);
         assert!(out.contains("\x1b[2;1H   "), "{out:?}");
     }
 
