@@ -9,7 +9,8 @@ use crossbeam_channel::Sender;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use yoyomi_core::{
-    At, Book, Cancel, Frame, Grid, ImageId, Jobs, Layer, PageCache, PageKind, Priority, Renderer, RendererKind, Result, Transform, Upload, fit_box,
+    At, Book, Cancel, Frame, Grid, ImageId, Jobs, Layer, PageCache, PageKind, PageRect, Priority, Renderer, RendererKind, Result, Transform, Upload,
+    fit_box,
 };
 use yoyomi_render::MAX_CELLS;
 
@@ -47,6 +48,9 @@ pub struct PageRequest {
     /// The page `transform.highlights` belong to; the other pages render
     /// without them.
     pub selected_page: usize,
+    /// The search marks of the pages shown and of the ones rendered ahead,
+    /// by page, in place of `transform.marks`; pages left out have none.
+    pub marks: Vec<(usize, Arc<[PageRect]>)>,
     /// Rows a plain-text page scrolls down; see `Pager::text_rows`.
     pub text_top: usize,
 }
@@ -284,6 +288,7 @@ impl Pager {
             transform: Transform {
                 invert: request.transform.invert && self.book.can_invert(page),
                 highlights: if page == request.selected_page { request.transform.highlights.clone() } else { Arc::from([]) },
+                marks: request.marks.iter().find(|(marked, _)| *marked == page).map_or_else(|| Arc::from([]), |(_, marks)| marks.clone()),
                 ..request.transform.clone()
             },
             kind: self.renderer.kind(),

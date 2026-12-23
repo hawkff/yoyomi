@@ -174,6 +174,26 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_pages_reverse_the_hits_until_esc() {
+        let (mut app, received) = reader(&[1]);
+        keys(&mut app, "/needle");
+        press(&mut app, KeyCode::Enter);
+        finish(&mut app, &received);
+        // The cells of "a Needle" on the hit's page.
+        let reversed = |app: &App| {
+            let (buf, _) = render(app);
+            let rows = (0..buf.area.height).map(|y| (y, (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()));
+            let (x, y) = rows.into_iter().find_map(|(y, row)| Some((row.find("a Needle")? as u16, y))).expect("the hit's line");
+            (x..x + 8).map(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED)).collect::<Vec<_>>()
+        };
+        assert_eq!(reversed(&app), [false, false, true, true, true, true, true, true]);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(reversed(&app), [false; 8], "esc clears the marks");
+        keys(&mut app, "n");
+        assert_eq!(status(&app), NO_SEARCH, "and ends the search");
+    }
+
+    #[test]
     fn the_final_status_counts_unread_pages() {
         let (mut app, received) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 200, 24);
         open(&mut app, "/books/text.epub", &[1], Some(3));

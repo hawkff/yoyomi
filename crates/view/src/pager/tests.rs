@@ -196,6 +196,7 @@ fn request(page: usize, spread: bool) -> PageRequest {
         margin: Grid::default(),
         transform: Transform::default(),
         selected_page: page,
+        marks: Vec::new(),
         text_top: 0,
     }
 }
@@ -332,6 +333,22 @@ fn each_page_of_a_spread_takes_its_own_highlights() {
         let lit: Vec<bool> = rig.pager.slots(&request).iter().map(|slot| !slot.key.transform.highlights.is_empty()).collect();
         assert_eq!(lit, [selected_page == 0, selected_page == 1], "selected page {selected_page}");
     }
+}
+
+#[test]
+fn search_marks_go_to_both_pages_of_a_spread_and_to_the_pages_ahead() {
+    // The marks stay off the top-left pixel, which names the page to the renderer.
+    let mut rig = rig_with(RendererKind::Kitty, 6, false, None, None, (4, 4));
+    let marks: Arc<[PageRect]> = Arc::from([PageRect { x0: 0.5, y0: 0.5, x1: 1.0, y1: 1.0 }]);
+    let marked = PageRequest { marks: [0, 1, 3].map(|page| (page, marks.clone())).to_vec(), ..request(0, true) };
+    let lit: Vec<bool> = rig.pager.slots(&marked).iter().map(|slot| !slot.key.transform.marks.is_empty()).collect();
+    assert_eq!(lit, [true, true]);
+    rig.pager.show(marked.clone());
+    rig.settle();
+    // The next spread rendered ahead with the marks of page 3, so the turn shows at once.
+    let turn = rig.pager.show(PageRequest { page: 2, ..marked });
+    assert!(turn.shown.is_some(), "pages 2 and 3 are ready");
+    assert_eq!(rig.renders_of(&[2, 3]), 2);
 }
 
 #[test]
