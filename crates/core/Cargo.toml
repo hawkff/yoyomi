@@ -10,7 +10,10 @@ publish.workspace = true
 
 [dependencies]
 image.workspace = true
+jxl.workspace = true
+libc.workspace = true
 parking_lot.workspace = true
+rav1d.workspace = true
 thiserror.workspace = true
 
 [lints]

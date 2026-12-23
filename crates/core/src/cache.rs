@@ -207,6 +207,10 @@ impl Book for PageCache {
         self.book.chapters(cancel)
     }
 
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        self.book.right_to_left(cancel)
+    }
+
     fn text_layer(&self, page: usize, cancel: &Cancel) -> Result<Option<Arc<TextLayer>>> {
         self.book.text_layer(page, cancel)
     }

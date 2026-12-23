@@ -58,6 +58,7 @@ struct Painted {
     size: Grid,
     webtoon: bool,
     spread: bool,
+    right_to_left: bool,
     quarter_turns: u8,
     zoom: f64,
     center: (f64, f64),
@@ -185,13 +186,14 @@ impl Reader {
         let state = &mut self.state;
         let (webtoon, zoomed) = (state.webtoon, state.zoom > 1.001);
         match key {
-            "q" => return Some(Action::Clear),
-            "Q" => return Some(Action::Save),
+            "q" => return Some(Action::Save),
+            "Q" => return Some(Action::Clear),
             "f" => return Some(Action::Return),
             "s" if !webtoon => {
                 state.spread = !state.spread;
                 self.reset_view();
             }
+            "m" if !webtoon => state.right_to_left = !state.right_to_left,
             "i" => state.invert = !state.invert,
             // Showing the strip again would drop the scrolling under way.
             "+" | "=" | "-" if webtoon => {
@@ -334,13 +336,14 @@ impl Reader {
             if x < left || x >= left + width || y < top || y >= top + height {
                 return None;
             }
-            let right = painted.spread && u32::from(at.col) * 2 >= u32::from(painted.size.cols);
+            let right = u32::from(at.col) * 2 >= u32::from(painted.size.cols);
+            let second = painted.spread && right != painted.right_to_left;
             // The zoom crop in fractions of the turned page, as crop_zoom takes it.
             let side = (1.0 / painted.zoom).min(1.0);
             let corner = |center: f64| (center - side / 2.0).max(0.0).min(1.0 - side);
             let (tx, ty) = (corner(painted.center.0) + (x - left) / width * side, corner(painted.center.1) + (y - top) / height * side);
             let (px, py) = unturn(painted.quarter_turns, tx, ty);
-            Some((painted.shown.page + usize::from(right), px, py))
+            Some((painted.shown.page + usize::from(second), px, py))
         })
     }
 
@@ -365,10 +368,12 @@ impl Reader {
             let request = PageRequest {
                 page: state.page,
                 spread: state.spread,
+                right_to_left: state.spread && state.right_to_left,
                 grid,
                 margin: Grid::default(),
                 transform,
                 selected_page: state.page,
+                marks: Vec::new(),
                 text_top: 0,
             };
             let update = self.pager.show(request);
@@ -381,8 +386,9 @@ impl Reader {
     fn apply(&mut self, update: Update, webtoon: bool) {
         let Some(shown) = update.shown.filter(|_| webtoon == self.state.webtoon) else { return };
         self.error = (!shown.errors.is_empty()).then(|| shown.errors.join("; "));
-        let State { spread, quarter_turns, zoom, center, .. } = self.state;
-        self.painted = Some(Painted { shown, size: self.size.unwrap_or_default(), webtoon, spread, quarter_turns, zoom, center });
+        let State { spread, right_to_left, quarter_turns, zoom, center, .. } = self.state;
+        let size = self.size.unwrap_or_default();
+        self.painted = Some(Painted { shown, size, webtoon, spread, right_to_left, quarter_turns, zoom, center });
         self.fresh = true;
     }
 

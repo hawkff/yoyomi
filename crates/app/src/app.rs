@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crossbeam_channel::Sender;
@@ -26,6 +26,9 @@ use crate::picker::{Picked, Picker};
 use crate::search::{self, LineKey};
 use crate::select::{self, Outcome, Select};
 use crate::shot;
+use crate::start::{self, MAX_RECENT, Start};
+
+mod right_to_left;
 
 const ZOOM_STEP: f64 = 1.25;
 const ZOOM_MAX: f64 = 8.0;
@@ -41,6 +44,8 @@ const SETTLE_TIME: Duration = Duration::from_millis(300);
 /// What reaches the event loop besides view events.
 pub enum Event {
     Input(Input),
+    /// The terminal closed, or the system asked the reader to end.
+    Closed,
     /// Reading the terminal failed; no more input will come.
     InputFailed(io::Error),
     /// A book that opened on a job thread for the open `request`, or why it
@@ -49,8 +54,12 @@ pub enum Event {
         request: u64,
         book: Result<Arc<dyn Book>, String>,
     },
+    /// The books the start screen lists.
+    Recent(Vec<(BookKey, Position)>),
     /// The outline of an open book, or why it could not be read.
     Chapters(Arc<PageCache>, Result<Vec<Chapter>, String>),
+    /// An open book says it reads right to left.
+    RightToLeft(Arc<PageCache>),
     /// Where a screenshot went, or why it failed.
     Shot(Result<PathBuf, String>),
     /// The text layer of `page` of `book`, loaded on a job thread.
@@ -69,10 +78,10 @@ pub enum Event {
 /// How the reader ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quit {
-    /// `q`: forget the saved position.
-    Clear,
-    /// `Q`: save the position.
+    /// `q`: save the position.
     Save,
+    /// `Q`: forget the saved position.
+    Clear,
 }
 
 /// The open book, its two views and its search, which stops when the book
@@ -116,12 +125,18 @@ struct Pane {
     /// The zoom and center the shown frame was rendered with; keys change
     /// `zoom` and `center` before their frame arrives.
     shown_crop: (f64, (f64, f64)),
+    /// Whether the shown frame is a right-to-left spread.
+    shown_right_to_left: bool,
     /// Under tmux, the uploads of the images `shown` draws, which a frame
     /// sends whenever it draws them anew.
     uploads: Vec<Upload>,
     loading: bool,
     /// The book's outline once it loaded, or why it did not.
     chapters: Option<Result<Vec<Chapter>, String>>,
+    /// Whether spreads run right to left, once the reader chose with `m`.
+    right_to_left: Option<bool>,
+    /// The book said it reads right to left.
+    book_right_to_left: bool,
 }
 
 impl Default for Pane {
@@ -139,9 +154,12 @@ impl Default for Pane {
             text_top: 0,
             shown: None,
             shown_crop: (1.0, (0.5, 0.5)),
+            shown_right_to_left: false,
             uploads: Vec::new(),
             loading: false,
             chapters: None,
+            right_to_left: None,
+            book_right_to_left: false,
         }
     }
 }
@@ -218,6 +236,7 @@ pub struct App {
     /// The chapter or bookmark menu on screen.
     pub menu: Option<Menu>,
     pub picker: Picker,
+    pub start: Start,
     /// The pane the picker on screen opens a book in.
     pub pick_for: Option<usize>,
     count: String,
@@ -286,6 +305,7 @@ impl App {
             help_page: 0,
             menu: None,
             picker: Picker::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
+            start: Start::default(),
             pick_for: None,
             count: String::new(),
             status: String::new(),
@@ -308,6 +328,9 @@ impl App {
     /// Opens up to two books, side by side when there are two.
     pub fn open_books(&mut self, books: &[PathBuf]) {
         self.split = books.len() > 1;
+        if books.is_empty() {
+            self.load_recent();
+        }
         for (i, book) in books.iter().take(2).enumerate() {
             self.open_in(i, book, None);
         }
@@ -362,17 +385,23 @@ impl App {
         let search = Search::new(book.inner().clone(), self.jobs.clone(), move |progress| {
             let _ = events.send(Event::Searched { book: searched.clone(), progress });
         });
+        // Before the saved position is read: the pane may open its own book again.
+        self.keep_place(i);
         let last = book.len().saturating_sub(1);
         let key = BookKey::new(book.path());
         let saved = self.positions.get(&key);
-        self.load_chapters(&book);
+        self.load_metadata(&book);
         if i == self.active && self.menu.as_ref().is_some_and(|menu| menu.kind == Kind::Chapters) {
             // The menu lists the chapters of the book this one replaces.
             self.close_overlay();
         }
-        self.cancel_searches();
         let name = mem::take(&mut self.panes[i].name);
-        self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, ..Pane::default() };
+        let right_to_left = saved.and_then(|saved| saved.right_to_left);
+        self.panes[i] = Pane { reader: Some(Reader { book, key, pager, strip, select, search }), name, right_to_left, ..Pane::default() };
+        // The book this one replaced drops its search with it.
+        if let Some(marked) = self.cancel_searches() {
+            self.show_pane(marked);
+        }
         self.pin_shown();
         self.serve_books();
         // A split keeps its layout; a single pane takes the saved one.
@@ -397,11 +426,16 @@ impl App {
         }
     }
 
-    /// Reads the outline of `book` in the background, for the chapter menu
-    /// and the chapter in the title.
-    fn load_chapters(&self, book: &Arc<PageCache>) {
+    /// Reads the reading direction of `book` in the background, then its
+    /// outline, for the chapter menu and the chapter in the title. Comics
+    /// keep both in ComicInfo.xml, which a solid RAR may decode a long way
+    /// to reach.
+    fn load_metadata(&self, book: &Arc<PageCache>) {
         let (book, events) = (book.clone(), self.events.clone());
         self.jobs.spawn(Priority::Neighbor, &Cancel::new(), move || {
+            if book.right_to_left(&Cancel::new()).unwrap_or(false) {
+                let _ = events.send(Event::RightToLeft(book.clone()));
+            }
             let chapters = book.chapters(&Cancel::new()).map_err(|error| error.to_string());
             let _ = events.send(Event::Chapters(book, chapters));
         });
@@ -434,8 +468,15 @@ impl App {
             Event::Input(Input::Resize(cols, rows)) => self.resize(cols, rows, Instant::now()),
             Event::Input(_) => {}
             Event::InputFailed(error) => self.input_error = Some(error),
+            Event::Closed => self.quit = Some(Quit::Save),
             Event::Opened { request, book } => self.on_opened(request, book),
+            Event::Recent(mut recent) => {
+                // A list asked for before a book was forgotten still holds it.
+                recent.retain(|(book, _)| self.positions.get(book).is_some());
+                self.start.set(recent);
+            }
             Event::Chapters(book, chapters) => self.on_chapters(&book, chapters),
+            Event::RightToLeft(book) => self.on_right_to_left(&book),
             Event::Shot(Ok(path)) => self.status = format!("saved {}", path.display()),
             Event::Shot(Err(error)) => self.status = format!("screenshot failed: {error}"),
             Event::TextLayer { book, page, layer } => self.text_layer(&book, page, layer),
@@ -626,26 +667,50 @@ impl App {
             }
             return;
         }
+        self.load_marked_layers(i);
         let request = self.page_request(i);
         let Some(reader) = &mut self.panes[i].reader else { return };
         let update = reader.pager.show(request);
         self.apply_to(i, update);
     }
 
-    fn page_request(&self, i: usize) -> PageRequest {
+    /// The pages pane `i` shows: its page, and the next one in a spread.
+    fn shown_pages(&self, i: usize) -> std::ops::Range<usize> {
+        let page = self.panes[i].page;
+        page..page + 1 + usize::from(self.spread && !self.split)
+    }
+
+    /// While pane `i`'s book has a search, starts loading the text layers of
+    /// the pages in view; their marks show once the layers arrive.
+    fn load_marked_layers(&mut self, i: usize) {
+        let Some(reader) = self.panes[i].reader.as_ref().filter(|reader| !reader.search.term().is_empty()) else { return };
+        let pages: Vec<usize> = self.shown_pages(i).filter(|&page| page < reader.book.len() && self.has_layer(&reader.book, page)).collect();
+        if let Some(reader) = &mut self.panes[i].reader {
+            pages.into_iter().for_each(|page| reader.select.load(page));
+        }
+    }
+
+    pub(crate) fn page_request(&self, i: usize) -> PageRequest {
         let pane = &self.panes[i];
         let spread = self.spread && !self.split;
         // The selection lies on one page, which may be either page of a spread.
-        let shown = pane.page..pane.page + 1 + usize::from(spread);
         let (selected_page, highlights) = pane
             .reader
             .as_ref()
-            .and_then(|reader| shown.map(|page| (page, reader.select.highlights(page))).find(|(_, highlights)| !highlights.is_empty()))
+            .and_then(|reader| self.shown_pages(i).map(|page| (page, reader.select.highlights(page))).find(|(_, highlights)| !highlights.is_empty()))
             .unwrap_or((pane.page, Arc::from([])));
         let transform = Transform { highlights, ..pane.transform() };
+        // Marks of the pages in view and of the ones the pager renders ahead,
+        // at most a spread away, whose layers are loaded.
+        let marks = pane.reader.as_ref().filter(|reader| !reader.search.term().is_empty()).map_or_else(Vec::new, |reader| {
+            let near = pane.page.saturating_sub(2)..pane.page + 4;
+            near.filter_map(|page| Some((page, reader.select.marks(page, reader.search.term())?))).collect()
+        });
         let body = self.body_box(i);
         let grid = Grid::new(body.cols, body.rows);
-        PageRequest { page: pane.page, spread, grid, margin: self.margin(), transform, selected_page, text_top: pane.text_top }
+        let right_to_left = spread && pane.reads_right_to_left();
+        let (page, margin, text_top) = (pane.page, self.margin(), pane.text_top);
+        PageRequest { page, spread, right_to_left, grid, margin, transform, selected_page, marks, text_top }
     }
 
     fn strip_request(&self, i: usize) -> StripRequest {
@@ -708,8 +773,9 @@ impl App {
             }
             reader.select.on_frame(&[shown.page, shown.page + usize::from(spread)]);
         }
-        // The views send frames of their latest request only, which the current zoom and center made.
+        // The views send frames of their latest request only, which the current zoom, center and direction made.
         pane.shown_crop = (pane.zoom, pane.center);
+        pane.shown_right_to_left = spread && pane.reads_right_to_left();
         pane.page = shown.page;
         pane.loading = false;
         pane.error = None;
@@ -801,7 +867,7 @@ impl App {
             self.pick_key(&name);
         } else if self.menu.is_some() {
             self.menu_key(&name);
-        } else {
+        } else if !(self.on_start() && self.start_key(&name)) {
             self.press(&name);
         }
     }
@@ -818,9 +884,13 @@ impl App {
         }
         let active = self.active;
         match key {
-            "q" | "ctrl+c" => self.quit = Some(Quit::Clear),
-            "Q" => self.quit = Some(Quit::Save),
+            "q" | "ctrl+c" => self.quit = Some(Quit::Save),
+            "Q" => self.quit = Some(Quit::Clear),
             "?" => self.help = true,
+            "esc" if self.count.is_empty() && self.search().is_some() => {
+                self.cancel_searches();
+                self.show_marks();
+            }
             "esc" => self.count.clear(),
             "j" | "k" | "J" | "K" => {
                 // A count past `isize::MAX` turns as far as the largest one.
@@ -854,6 +924,7 @@ impl App {
                 self.spread = !self.spread;
                 self.show_pane(active);
             }
+            "m" => self.toggle_right_to_left(),
             "t" => self.toggle_strip(false),
             "T" => self.toggle_strip(true),
             "[" | "]" if self.webtoon && self.theater => {
@@ -1165,9 +1236,22 @@ impl App {
     fn text_layer(&mut self, book: &Arc<PageCache>, page: usize, layer: yoyomi_core::Result<Option<Arc<TextLayer>>>) {
         let Some(i) = self.pane_of(book) else { return };
         let view = self.select_view(i);
+        let shown = self.shown_pages(i);
         let Some(reader) = &mut self.panes[i].reader else { return };
-        let outcome = reader.select.on_layer(page, layer, &view);
+        let mut outcome = reader.select.on_layer(page, layer, &view);
+        outcome.redraw |= !self.webtoon && shown.contains(&page) && reader.select.marks(page, reader.search.term()).is_some();
         self.select_outcome(i, outcome);
+    }
+
+    /// Whether `page` of `book` shows as an image over a text layer, which
+    /// the mouse and the search marks use: rendered pages, and text pages
+    /// but under half blocks, which show them as text.
+    fn has_layer(&self, book: &PageCache, page: usize) -> bool {
+        match book.kind(page) {
+            PageKind::Rendered => true,
+            PageKind::Text => self.renderer.kind() != RendererKind::HalfBlock,
+            _ => false,
+        }
     }
 
     /// The pages of pane `i` under the mouse. Webtoon mode and turned pages
@@ -1180,12 +1264,7 @@ impl App {
             && !self.webtoon
             && pane.quarter_turns == 0
         {
-            let text_images = self.renderer.kind() != RendererKind::HalfBlock;
-            slots = select::slots(shown, self.scene_box(i), self.rows, |page| match reader.book.kind(page) {
-                PageKind::Rendered => true,
-                PageKind::Text => text_images,
-                _ => false,
-            });
+            slots = select::slots(shown, self.scene_box(i), self.rows, pane.shown_right_to_left, |page| self.has_layer(&reader.book, page));
         }
         let (zoom, center) = pane.shown_crop;
         select::View { slots, zoom, center }
@@ -1221,6 +1300,9 @@ impl App {
         let mut path = format!("b/{}/?p={}", self.active, pane.page);
         if pane.invert {
             path.push_str("&invert=1");
+        }
+        if pane.reads_right_to_left() {
+            path.push_str("&rtl=1");
         }
         self.serve_books();
         self.status = match self.web.open(&path) {
@@ -1275,6 +1357,7 @@ impl App {
             zoom: pane.zoom,
             center: pane.center,
             spread: self.spread && !self.split,
+            right_to_left: pane.reads_right_to_left(),
             invert: pane.invert,
             glide_ms: self.settings.glide_ms,
             theater_width: self.settings.theater_width,
@@ -1302,6 +1385,7 @@ impl App {
             }
         };
         let state = outcome.state;
+        self.take_native_direction(state.right_to_left);
         self.settings.theater_width = state.theater_width.clamp(Settings::MIN_THEATER_WIDTH, 100);
         self.set_glide(state.glide_ms);
         match outcome.action {
@@ -1309,7 +1393,7 @@ impl App {
             yoyomi_native::Action::Save => {
                 let offset = if state.webtoon { state.offset } else { 0.0 };
                 let theater = state.webtoon && state.theater;
-                self.native_save = Some(Position { page: state.page, offset, scroll: 0.0, webtoon: state.webtoon, theater });
+                self.native_save = Some(Position { page: state.page, offset, scroll: 0.0, webtoon: state.webtoon, theater, ..Position::default() });
                 self.quit = Some(Quit::Save);
             }
             yoyomi_native::Action::Clear => self.quit = Some(Quit::Clear),
@@ -1369,6 +1453,7 @@ impl App {
                     reader.search.start(&term);
                     self.status = format!("OCR search {term:?}…");
                 }
+                self.show_marks();
             }
         }
         self.search_line = None;
@@ -1390,6 +1475,11 @@ impl App {
         self.panes.iter().enumerate().find_map(|(i, pane)| Some((i, &pane.reader.as_ref()?.search)).filter(|(_, search)| !search.term().is_empty()))
     }
 
+    /// The term of pane `i`'s search in its searchable form, empty without one.
+    pub(crate) fn search_term(&self, i: usize) -> &str {
+        self.panes[i].reader.as_ref().map_or("", |reader| reader.search.term())
+    }
+
     /// A step of the search of the pane reading `book`: a search that ends
     /// says so, and turns to its first hit while its pane is active.
     fn searched(&mut self, book: &Arc<PageCache>, progress: Progress) {
@@ -1401,7 +1491,10 @@ impl App {
         self.status = search::finished(&reader.search);
         if !reader.search.hits().is_empty() && i == self.active {
             let not_searched = search::not_searched(&reader.search);
-            self.status = self.go_to_hit(true) + &not_searched;
+            // Hits in view keep the page; else the search goes to the next one.
+            let search = self.panes[i].reader.as_ref().map(|reader| &reader.search);
+            let in_view = search.and_then(|search| Some(search::at_hit(search, self.shown_pages(i).find(|page| search.hits().contains(page))?)));
+            self.status = in_view.unwrap_or_else(|| self.go_to_hit(true)) + &not_searched;
         }
     }
 
@@ -1419,11 +1512,22 @@ impl App {
         }
     }
 
-    /// Stops the reader's search, as opening or closing a book and a change
-    /// of the pane layout do.
-    fn cancel_searches(&mut self) {
+    /// Stops the reader's search, as opening or closing a book, a change of
+    /// the pane layout and `esc` do. Returns the pane it marked, which shows
+    /// its marks until it renders again.
+    fn cancel_searches(&mut self) -> Option<usize> {
+        let marked = self.search().map(|(i, _)| i);
         for reader in self.panes.iter_mut().filter_map(|pane| pane.reader.as_mut()) {
             reader.search.cancel();
+        }
+        marked
+    }
+
+    /// Renders the pages again with the marks of the reader's search, or
+    /// without once it ended. The webtoon strip shows none.
+    fn show_marks(&mut self) {
+        if !self.webtoon {
+            self.show_all();
         }
     }
 
@@ -1432,6 +1536,7 @@ impl App {
     /// `x`: closes the book in pane `i`; a split becomes one pane.
     fn close_pane(&mut self, i: usize) {
         self.cancel_searches();
+        self.keep_place(i);
         self.panes[i] = Pane::default();
         if self.split {
             if i == 0 {
@@ -1442,6 +1547,41 @@ impl App {
         }
         self.serve_books();
         self.relayout();
+        self.load_recent();
+    }
+
+    /// Whether the start screen shows: one pane, without a book.
+    pub fn on_start(&self) -> bool {
+        !self.split && self.empty(0)
+    }
+
+    /// Lists the books read last for the start screen, those that are still
+    /// there. Asking for them can take long on a network share, so a job does.
+    fn load_recent(&mut self) {
+        if !self.on_start() {
+            return;
+        }
+        let (recent, events) = (self.positions.recent(), self.events.clone());
+        self.jobs.spawn(Priority::Visible, &Cancel::new(), move || {
+            let recent = recent.into_iter().filter(|(book, _)| book.path().is_file()).take(MAX_RECENT).collect();
+            let _ = events.send(Event::Recent(recent));
+        });
+    }
+
+    /// Takes a key of the start screen; false for one it does not use.
+    fn start_key(&mut self, key: &str) -> bool {
+        let Ok(action) = self.start.key(key) else { return false };
+        self.status.clear();
+        match action {
+            Some(start::Action::Open(book)) => self.open_in(0, book.path(), None),
+            Some(start::Action::Forget(book)) => {
+                self.positions.delete(&book);
+                self.start.remove(&book);
+                self.load_recent();
+            }
+            None => {}
+        }
+        true
     }
 
     /// Shows the picker for a book to open in pane `i`.
@@ -1625,14 +1765,14 @@ impl App {
 
     /// The errors of the pages of pane `i`'s spread that failed, each with
     /// the first column and the width of its half. The pager reports errors
-    /// in slot order, so they go to the halves no layer fills.
+    /// in page order, so they go to the halves no layer fills.
     pub fn spread_errors(&self, i: usize) -> Vec<((u16, u16), String)> {
         let pane = &self.panes[i];
         let (Some(shown), Some(reader), Some(halves)) = (&pane.shown, &pane.reader, self.spread_halves(i)) else { return Vec::new() };
         if pane.error.is_some() {
             return Vec::new();
         }
-        let half = halves[0].1;
+        let half = halves[0].1.min(halves[1].1);
         let slots = if shown.page + 1 < reader.book.len() { 2 } else { 1 };
         let filled = |right: bool| {
             shown.scene.layers.iter().any(|layer| match layer {
@@ -1644,20 +1784,23 @@ impl App {
                 _ => false,
             })
         };
-        let open = halves.into_iter().take(slots).enumerate().filter(|&(slot, _)| !filled(slot == 1)).map(|(_, columns)| columns);
+        let right = |&(x, _): &(u16, u16)| x > halves[0].0.min(halves[1].0);
+        let open = halves.into_iter().take(slots).filter(|columns| !filled(right(columns)));
         open.zip(shown.errors.iter().cloned()).collect()
     }
 
-    /// The first column and the width of each half of pane `i`'s body in a
-    /// spread: the left half takes half the columns but the gap, the right
-    /// one the rest after it.
+    /// The first column and the width of the halves of pane `i`'s body in a
+    /// spread, in page order: the left half takes half the columns but the
+    /// gap, the right one the rest after it, and right to left the first
+    /// page takes the right one.
     pub fn spread_halves(&self, i: usize) -> Option<[(u16, u16); 2]> {
         if !self.spread || self.split || self.webtoon {
             return None;
         }
         let body = self.body_box(i);
         let half = body.cols.saturating_sub(1) / 2;
-        Some([(body.x, half), (body.x + half + 1, body.cols.saturating_sub(half + 1))])
+        let halves = [(body.x, half), (body.x + half + 1, body.cols.saturating_sub(half + 1))];
+        Some(if self.panes[i].reads_right_to_left() { [halves[1], halves[0]] } else { halves })
     }
 
     /// The left part of the status bar.
@@ -1690,40 +1833,49 @@ impl App {
 
     // ---- leaving -----------------------------------------------------------------
 
+    /// Where the reader is in the book of pane `i`, with the book's key.
+    fn place(&self, i: usize) -> Option<(BookKey, Position)> {
+        let pane = &self.panes[i];
+        let reader = pane.reader.as_ref()?;
+        let read_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        let mut place = Position { page: pane.page, read_at, pages: reader.book.len(), right_to_left: pane.right_to_left, ..Position::default() };
+        if self.webtoon {
+            let StripPosition { page, offset } = reader.strip.position();
+            place = Position { page, offset, scroll: reader.strip.pending(), webtoon: true, theater: self.theater, ..place };
+        }
+        Some((reader.key.clone(), place))
+    }
+
+    /// Keeps the place in the book that is about to leave pane `i`. `finish`
+    /// writes it: a save waits for the disk, which would hold up the keys.
+    fn keep_place(&mut self, i: usize) {
+        if let Some((key, place)) = self.place(i) {
+            self.positions.set(&key, place);
+        }
+    }
+
     /// Saves or forgets the positions as `quit` asks, saves changed settings,
     /// closes the books and returns what went wrong with the saved positions
     /// or else with the settings.
     pub fn finish(&mut self) -> Option<String> {
         self.web.close();
         let settings = self.settings.save().err().map(|error| format!("save settings: {error}"));
-        let native = self.native_save.take().zip(self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone()));
-        let mut readers: Vec<(Reader, usize)> = self.panes.iter_mut().filter_map(|pane| Some((pane.reader.take()?, pane.page))).collect();
+        let native = self.native_save.take();
         // The active pane saves last, so its page wins when both show one book.
-        if self.active == 0 {
-            readers.reverse();
-        }
-        if readers.is_empty() {
-            return settings;
-        }
-        for (reader, page) in &readers {
-            let key = &reader.key;
-            match self.quit {
-                Some(Quit::Save) if self.webtoon => {
-                    let at = reader.strip.position();
-                    let position =
-                        Position { page: at.page, offset: at.offset, scroll: reader.strip.pending(), webtoon: true, theater: self.theater };
-                    self.positions.set(key, position);
+        let open: Vec<_> = [1 - self.active, self.active].into_iter().filter_map(|i| self.place(i)).collect();
+        let active = self.panes[self.active].reader.as_ref().map(|reader| reader.key.clone());
+        for (key, place) in open {
+            match (self.quit, native) {
+                (Some(Quit::Save), Some(at)) if Some(&key) == active.as_ref() => {
+                    self.positions.set(&key, Position { read_at: place.read_at, pages: place.pages, right_to_left: place.right_to_left, ..at });
                 }
-                Some(Quit::Save) => self.positions.set(key, Position { page: *page, ..Position::default() }),
-                _ => self.positions.delete(key),
+                (Some(Quit::Save), _) => self.positions.set(&key, place),
+                _ => self.positions.delete(&key),
             }
-        }
-        if let (Some(Quit::Save), Some((position, key))) = (self.quit, native) {
-            self.positions.set(&key, position);
         }
         let verb = if self.quit == Some(Quit::Save) { "save" } else { "clear" };
         let result = self.positions.save().err().map(|error| format!("{verb} progress: {error}"));
-        drop(readers);
+        self.panes = Default::default();
         self.jobs.shutdown();
         result.or(settings)
     }
@@ -2045,7 +2197,7 @@ pub(crate) mod tests {
         let outcome = yoyomi_native::Outcome { state, action: yoyomi_native::Action::Save, error: Some("page 5: broken".into()) };
         assert_eq!(app.native_done(yoyomi_native::State::default(), Ok(outcome)).as_deref(), Some("native reader: page 5: broken"));
         assert_eq!(app.quit, Some(Quit::Save));
-        assert_eq!(app.native_save, Some(Position { page: 4, offset: 0.25, scroll: 0.0, webtoon: true, theater: false }));
+        assert_eq!(app.native_save, Some(Position { page: 4, offset: 0.25, scroll: 0.0, webtoon: true, theater: false, ..Position::default() }));
     }
 
     #[test]
@@ -2172,11 +2324,71 @@ pub(crate) mod tests {
     #[test]
     fn quit_keys_choose_the_save_policy() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        for (key, quit) in [(KeyCode::Char('q').into(), Quit::Clear), (KeyCode::Char('Q').into(), Quit::Save), (ctrl_c, Quit::Clear)] {
+        let mut app = reader(5);
+        app.on_event(Event::Closed);
+        assert_eq!(app.quit, Some(Quit::Save), "a closed terminal");
+        for (key, quit) in [(KeyCode::Char('q').into(), Quit::Save), (KeyCode::Char('Q').into(), Quit::Clear), (ctrl_c, Quit::Save)] {
             let mut app = reader(5);
             app.on_event(Event::Input(Input::Key(key)));
             assert_eq!(app.quit, Some(quit), "{key:?}");
         }
+    }
+
+    /// The position saved for `key`, without when and of how many pages.
+    fn saved(app: &App, key: &BookKey) -> Option<Position> {
+        app.positions.get(key).map(|position| Position { read_at: 0, pages: 0, ..position })
+    }
+
+    #[test]
+    fn quitting_dates_the_position_and_big_q_forgets_it() {
+        let key = BookKey::new(Path::new("/books/fake.cbz"));
+        let mut app = reader(5);
+        keys(&mut app, "jq");
+        app.finish();
+        let position = app.positions.get(&key).expect("q saves the position");
+        assert!(position.page == 1 && position.pages == 5 && position.read_at > 1_700_000_000, "{position:?}");
+        assert_eq!(app.positions.recent(), [(key.clone(), position)]);
+
+        let mut app = reader(5);
+        app.positions.set(&key, position);
+        keys(&mut app, "Q");
+        app.finish();
+        assert_eq!(app.positions.get(&key), None);
+    }
+
+    #[test]
+    fn a_book_that_leaves_its_pane_keeps_its_place_and_joins_the_list() {
+        let (first, second) = (fixture("nested.cbz"), fixture("webtoon.cbz"));
+        let (mut app, received) = app_with(Arc::new(HalfBlock::new(CellSize::FALLBACK)), 80, 24);
+        let next = |wanted: fn(&Event) -> bool| {
+            let events = std::iter::from_fn(|| received.recv_timeout(Duration::from_secs(5)).ok());
+            events.into_iter().find(wanted).expect("the event arrives")
+        };
+        let opened = |event: &Event| matches!(event, Event::Opened { .. });
+        for (path, turns) in [(&first, "jj"), (&second, "j")] {
+            app.open_in(0, path, None);
+            app.on_event(next(opened));
+            keys(&mut app, turns);
+        }
+        assert_eq!(app.positions.get(&BookKey::new(&first)).map(|at| at.page), Some(2), "opening another book saved the place");
+        keys(&mut app, "x");
+        assert!(app.on_start());
+        app.on_event(next(|event| matches!(event, Event::Recent(recent) if recent.len() == 2)));
+
+        // The list opens a book where the reader left it, and d takes one off.
+        let row = |app: &App, key: &BookKey| app.positions.recent().iter().position(|(book, _)| book == key);
+        let digit = row(&app, &BookKey::new(&first)).expect("a listed book") + 1;
+        keys(&mut app, &digit.to_string());
+        app.on_event(next(opened));
+        assert_eq!(app.panes[0].page, 2);
+        // Each d takes one book, and a list from before brings none back.
+        keys(&mut app, "x");
+        let stale = app.positions.recent();
+        app.on_event(Event::Recent(stale.clone()));
+        keys(&mut app, "dd");
+        app.on_event(Event::Recent(stale));
+        assert!(app.positions.recent().is_empty());
+        assert_eq!(app.start.key("enter"), Ok(None), "the list is empty");
     }
 
     #[test]
@@ -2189,7 +2401,7 @@ pub(crate) mod tests {
                 app.panes[i].page = 3 + i;
             }
             app.active = active;
-            keys(&mut app, "Q");
+            keys(&mut app, "q");
             app.finish();
             assert_eq!(app.positions.get(&BookKey::new(Path::new("/books/a.cbz"))).map(|at| at.page), Some(3 + active));
         }
@@ -2914,14 +3126,13 @@ pub(crate) mod tests {
         app.quit = Some(Quit::Save);
         app.finish();
         let path = fixture("webtoon.cbz");
-        assert_eq!(
-            app.positions.get(&BookKey::new(&path)),
-            Some(Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: false })
-        );
+        let want = Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: false, ..Position::default() };
+        assert_eq!(saved(&app, &BookKey::new(&path)), Some(want));
 
         let (mut app, _views) = webtoon_reader(false);
-        app.positions.set(&BookKey::new(&path), Position { page: 2, offset: 0.5, scroll: 7.0, webtoon: true, theater: false });
+        app.positions.set(&BookKey::new(&path), Position { page: 2, offset: 0.5, scroll: 7.0, webtoon: true, theater: false, ..Position::default() });
         let Ok(Opened::Book(book)) = yoyomi_formats::open(&path) else { panic!("the fixture opens as a comic") };
+        app.panes[0] = Pane::default(); // a book that leaves the pane saves its own place
         deliver(&mut app, 0, path.to_str().expect("a UTF-8 path"), Ok(book));
         let (at, pending) = strip_place(&app);
         assert_eq!((at.page, at.offset, pending), (2, 0.5, 7.0));
@@ -3028,12 +3239,14 @@ pub(crate) mod tests {
         app.finish();
         let path = fixture("webtoon.cbz");
         let key = BookKey::new(&path);
-        assert_eq!(app.positions.get(&key), Some(Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: true }));
+        let want = Position { page: at.page, offset: at.offset, scroll: pending, webtoon: true, theater: true, ..Position::default() };
+        assert_eq!(saved(&app, &key), Some(want));
 
         for (webtoon, theater, restored) in [(true, true, true), (false, true, false), (true, false, false)] {
             let (mut app, _views) = kitty_reader("webtoon.cbz", false);
-            app.positions.set(&key, Position { page: 2, offset: 0.5, scroll: 0.0, webtoon, theater });
+            app.positions.set(&key, Position { page: 2, offset: 0.5, scroll: 0.0, webtoon, theater, ..Position::default() });
             let Ok(Opened::Book(book)) = yoyomi_formats::open(&path) else { panic!("the fixture opens as a comic") };
+            app.panes[0] = Pane::default();
             deliver(&mut app, 0, path.to_str().expect("a UTF-8 path"), Ok(book));
             assert_eq!((app.webtoon, app.theater, app.strip_request(0).fill.is_some()), (webtoon, restored, restored), "{webtoon} {theater}");
             if webtoon {
@@ -3532,7 +3745,7 @@ pub(crate) mod tests {
         assert!(app.title(0).starts_with("🔖 Fake  1/3"), "{}", app.title(0));
         app.quit = Some(Quit::Save);
         app.finish();
-        assert_eq!(app.positions.get(&key), Some(Position::default()));
+        assert_eq!(saved(&app, &key), Some(Position::default()));
     }
 
     #[test]

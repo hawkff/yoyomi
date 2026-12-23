@@ -541,7 +541,7 @@ impl Layout {
             self.active_images.remove(name);
             return result;
         }
-        if !matches!(media.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/bmp") {
+        if !matches!(media.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/bmp" | "image/avif" | "image/jxl") {
             return Err(invalid(format!("EPUB unsupported image resource: {name}")));
         }
         let resource = pkg.files.get(name).ok_or_else(|| invalid(format!("EPUB missing resource: {name}")))?.clone();

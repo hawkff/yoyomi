@@ -11,8 +11,8 @@ use cosmic_text::{FontSystem, SwashCache, SwashContent};
 use parking_lot::Mutex;
 use yoyomi_core::image::{ImageFormat, Rgba, RgbaImage};
 use yoyomi_core::{
-    Book, Cancel, Chapter, Encoded, Error, Link, LinkSpan, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextBox, TextLayer, TextLine, check_size,
-    decode, decoded_size, image,
+    Book, Cancel, Chapter, Encoded, Error, Link, LinkSpan, MAX_PAGE_BYTES, PageKind, Pixels, Result, TextBox, TextLayer, TextLine, browser_encoded,
+    decode, decoded_size,
 };
 use yoyomi_formats::lock_or_cancel;
 use zip::ZipArchive;
@@ -35,6 +35,8 @@ pub(crate) struct TextBook {
     raster: Mutex<(FontSystem, SwashCache)>,
     /// Text layers in the order they were made.
     layers: Mutex<VecDeque<(usize, Arc<TextLayer>)>>,
+    /// An EPUB spine's `page-progression-direction="rtl"`.
+    pub(crate) right_to_left: bool,
     closed: Cancel,
 }
 
@@ -58,6 +60,7 @@ impl TextBook {
             zip: Mutex::new(zip),
             raster: Mutex::new((fonts, SwashCache::new())),
             layers: Mutex::new(VecDeque::new()),
+            right_to_left: false,
             closed: Cancel::new(),
         }
     }
@@ -259,6 +262,11 @@ impl Book for TextBook {
         self.chapters.clone().map_err(Error::Format)
     }
 
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        cancel.check()?;
+        Ok(self.right_to_left)
+    }
+
     fn text_layer(&self, page: usize, cancel: &Cancel) -> Result<Option<Arc<TextLayer>>> {
         cancel.check()?;
         let Some(lines) = self.lines(page) else { return Ok(None) };
@@ -299,13 +307,15 @@ impl Book for TextBook {
                 self.rasterize(lines, cancel)?.write_to(&mut png, ImageFormat::Png)?;
                 Ok(Encoded { bytes: png.into_inner().into(), mime: "image/png" })
             }
-            Page::Image(resource) => {
-                let bytes = self.bytes(resource, cancel)?;
-                let (width, height) = decoded_size(&bytes)?;
-                check_size(width, height)?;
-                let mime = image::guess_format(&bytes)?.to_mime_type();
-                Ok(Encoded { bytes, mime })
-            }
+            Page::Image(resource) => browser_encoded(self.bytes(resource, cancel)?, None, cancel),
+        }
+    }
+
+    /// Spares the second decode of a picture the browser gets as PNG.
+    fn encoded_from(&self, page: usize, pixels: &Pixels, cancel: &Cancel) -> Result<Encoded> {
+        match self.page_at(page)? {
+            Page::Image(resource) => browser_encoded(self.bytes(resource, cancel)?, Some(pixels), cancel),
+            Page::Text(_) => self.encoded(page, cancel),
         }
     }
 

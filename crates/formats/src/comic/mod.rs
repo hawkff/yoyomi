@@ -1,8 +1,11 @@
-//! ZIP and RAR comic archives.
+//! ZIP, RAR, 7z and tar comic archives.
 
 mod chapters;
 mod natsort;
+mod pass;
 mod rar;
+mod sevenz;
+mod tar;
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -10,13 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, check_size, decode, decoded_size, image};
+use yoyomi_core::{Book, Cancel, Chapter, Encoded, Error, MAX_PAGE_BYTES, PageKind, Pixels, Result, browser_encoded, decode, decoded_size};
 use zip::ZipArchive;
 
-use crate::rendered::encoded::png;
 use crate::{Opened, TextFormat, file_name, is_hidden, lock_or_cancel, zip_archive};
 
-const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "jxl"];
 
 /// The most bytes ComicInfo.xml may take.
 const MAX_METADATA_BYTES: usize = 1 << 20;
@@ -34,29 +36,34 @@ enum Archive {
     /// `None` once the book closes.
     Zip(Mutex<Option<ZipArchive<BufReader<File>>>>),
     Rar(rar::Rar),
+    SevenZ(sevenz::SevenZ),
+    Tar(tar::Tar),
 }
 
-/// Opens `path` as a ZIP or RAR archive, told apart by signature. Comic
-/// archives come back as books; EPUB, DOCX and zipped FB2 come back as text
-/// formats. Returns `None` when the file is neither ZIP nor RAR, so `open`
+/// Opens `path` as a ZIP, RAR, 7z or tar archive, told apart by signature.
+/// Comic archives come back as books; EPUB, DOCX and zipped FB2 come back as
+/// text formats. Returns `None` when the file is none of these, so `open`
 /// can try other formats.
 pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
     let file_name = file_name(path);
-    let (archive, entries) = match zip_archive(File::open(path)?) {
-        Ok(zip) => {
-            let mut entries = Vec::new();
-            for (index, name) in zip.file_names().enumerate() {
-                let name = name.map_err(|e| Error::Format(format!("open {file_name}: {e}")))?;
-                if !name.ends_with('/') {
-                    entries.push(Entry { name: name.into_owned(), index });
-                }
+    let named = |e: Error| Error::Format(format!("open {file_name}: {e}"));
+    let (archive, entries) = if let Ok(zip) = zip_archive(File::open(path)?) {
+        let mut entries = Vec::new();
+        for (index, name) in zip.file_names().enumerate() {
+            let name = name.map_err(|e| Error::Format(format!("open {file_name}: {e}")))?;
+            if !name.ends_with('/') {
+                entries.push(Entry { name: name.into_owned(), index });
             }
-            (Archive::Zip(Mutex::new(Some(zip))), entries)
         }
-        Err(_) => match rar::Rar::open(path).map_err(|e| Error::Format(format!("open {file_name}: {e}")))? {
-            Some((rar, entries)) => (Archive::Rar(rar), entries),
-            None => return Ok(None),
-        },
+        (Archive::Zip(Mutex::new(Some(zip))), entries)
+    } else if let Some((rar, entries)) = rar::Rar::open(path).map_err(named)? {
+        (Archive::Rar(rar), entries)
+    } else if let Some((sevenz, entries)) = sevenz::SevenZ::open(path).map_err(named)? {
+        (Archive::SevenZ(sevenz), entries)
+    } else if let Some((tar, entries)) = tar::Tar::open(path).map_err(named)? {
+        (Archive::Tar(tar), entries)
+    } else {
+        return Ok(None);
     };
 
     // The contents win over the extension: an EPUB container, then DOCX, then
@@ -85,7 +92,7 @@ pub(crate) fn open(path: &Path) -> Result<Option<Opened>> {
     }
     pages.sort_by(|a, b| natsort::natural_cmp(&a.name, &b.name));
     let title = path.file_stem().map_or_else(|| file_name.clone(), |stem| stem.to_string_lossy().into_owned());
-    let comic = Comic { path: path.to_path_buf(), title, archive, pages, comic_info, closed: Cancel::new() };
+    let comic = Comic { path: path.to_path_buf(), title, archive, pages, comic_info, comic_info_xml: Mutex::new(None), closed: Cancel::new() };
     Ok(Some(Opened::Book(Arc::new(comic))))
 }
 
@@ -95,6 +102,11 @@ fn is_page(name: &str) -> bool {
 
 fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Entry names use `/`, as RAR and 7z archives from Windows may not.
+fn entry_name(name: &str) -> String {
+    name.replace('\\', "/")
 }
 
 /// The text after the last dot of the base name, or "".
@@ -109,10 +121,26 @@ struct Comic {
     archive: Archive,
     pages: Vec<Entry>,
     comic_info: Option<Entry>,
+    /// ComicInfo.xml once read. The outline and the reading direction both
+    /// come from it, and in a solid RAR a second read decodes the archive
+    /// up to it again.
+    comic_info_xml: Mutex<Option<Arc<[u8]>>>,
     closed: Cancel,
 }
 
 impl Comic {
+    /// The bytes of ComicInfo.xml, read on the first call, or `None` when
+    /// the archive has none.
+    fn comic_info(&self, cancel: &Cancel) -> Result<Option<Arc<[u8]>>> {
+        let Some(entry) = &self.comic_info else { return Ok(None) };
+        if let Some(xml) = self.comic_info_xml.lock().clone() {
+            return Ok(Some(xml));
+        }
+        let xml: Arc<[u8]> = self.read(entry, MAX_METADATA_BYTES, cancel)?.into();
+        *self.comic_info_xml.lock() = Some(xml.clone());
+        Ok(Some(xml))
+    }
+
     /// The bytes of `entry`, failing past `limit` bytes.
     fn read(&self, entry: &Entry, limit: usize, cancel: &Cancel) -> Result<Vec<u8>> {
         cancel.check()?;
@@ -126,6 +154,8 @@ impl Comic {
                 read_bounded(file, limit, cancel, &self.closed)?
             }
             Archive::Rar(rar) => rar.read(entry.index, &entry.name, cancel)?,
+            Archive::SevenZ(sevenz) => sevenz.read(entry.index, &entry.name, cancel)?,
+            Archive::Tar(tar) => tar.read(entry.index, limit, cancel, &self.closed)?,
         };
         if data.len() > limit {
             return Err(Error::Limit(format!("{} exceeds {limit} bytes", entry.name)));
@@ -186,8 +216,8 @@ impl Book for Comic {
 
     /// ComicInfo.xml bookmarks, or else one chapter per folder of pages.
     fn chapters(&self, cancel: &Cancel) -> Result<Vec<Chapter>> {
-        if let Some(entry) = &self.comic_info {
-            let bookmarks = chapters::comic_info(&self.read(entry, MAX_METADATA_BYTES, cancel)?, self.pages.len())?;
+        if let Some(xml) = self.comic_info(cancel)? {
+            let bookmarks = chapters::comic_info(&xml, self.pages.len())?;
             if !bookmarks.is_empty() {
                 return Ok(bookmarks);
             }
@@ -196,23 +226,31 @@ impl Book for Comic {
         Ok(chapters::folders(self.pages.iter().map(|page| page.name.as_str())))
     }
 
-    fn encoded(&self, page: usize, cancel: &Cancel) -> Result<Encoded> {
-        let bytes = self.page_bytes(page, cancel)?;
-        let (width, height) = decoded_size(&bytes)?;
-        check_size(width, height)?;
-        let format = image::guess_format(&bytes)?;
-        // Browsers cannot show PPM.
-        if format == image::ImageFormat::Pnm {
-            return png(&decode(&bytes, cancel)?);
+    /// ComicInfo.xml's `<Manga>YesAndRightToLeft</Manga>`.
+    fn right_to_left(&self, cancel: &Cancel) -> Result<bool> {
+        match self.comic_info(cancel)? {
+            Some(xml) => chapters::right_to_left(&xml),
+            None => Ok(false),
         }
-        Ok(Encoded { bytes: bytes.into(), mime: format.to_mime_type() })
+    }
+
+    fn encoded(&self, page: usize, cancel: &Cancel) -> Result<Encoded> {
+        browser_encoded(self.page_bytes(page, cancel)?.into(), None, cancel)
+    }
+
+    /// Spares the second decode of a page the browser gets as PNG.
+    fn encoded_from(&self, page: usize, pixels: &Pixels, cancel: &Cancel) -> Result<Encoded> {
+        browser_encoded(self.page_bytes(page, cancel)?.into(), Some(pixels), cancel)
     }
 
     fn close(&self) {
         self.closed.cancel();
+        *self.comic_info_xml.lock() = None;
         match &self.archive {
             Archive::Zip(zip) => *zip.lock() = None,
             Archive::Rar(rar) => rar.close(),
+            Archive::SevenZ(sevenz) => sevenz.close(),
+            Archive::Tar(tar) => tar.close(),
         }
     }
 }
@@ -225,7 +263,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use yoyomi_core::image::{ImageFormat, RgbaImage};
+    use yoyomi_core::image::{self, ImageFormat, RgbaImage};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
@@ -288,6 +326,7 @@ mod tests {
             archive: Archive::Zip(Mutex::new(Some(zip))),
             pages: vec![page],
             comic_info: None,
+            comic_info_xml: Mutex::new(None),
             closed: Cancel::new(),
         });
         let Archive::Zip(zip) = &comic.archive else { unreachable!() };
@@ -376,25 +415,55 @@ mod tests {
     }
 
     #[test]
-    fn nested_zip_pages_come_in_natural_order() {
-        let book = open_book(&fixture("nested.cbz"));
-        assert_eq!(book.title(), "nested");
-        assert!(book.path().is_absolute());
-        assert_eq!(book.len(), 5);
-        let cancel = Cancel::new();
-        for i in 0..5u8 {
-            let pixels = book.page(i.into(), &cancel).unwrap();
-            assert_eq!(pixels.get_pixel(0, 0).0, [i * 40, 255 - i * 40, 128, 255], "page {i}");
+    fn nested_pages_come_in_natural_order_in_every_container() {
+        for name in ["nested.cbz", "nested.cb7", "nested.cbt"] {
+            let book = open_book(&fixture(name));
+            assert_eq!(book.title(), "nested");
+            assert!(book.path().is_absolute());
+            assert_eq!(book.len(), 5, "{name}");
+            let cancel = Cancel::new();
+            for i in 0..5u8 {
+                let pixels = book.page(i.into(), &cancel).unwrap();
+                assert_eq!(pixels.get_pixel(0, 0).0, [i * 40, 255 - i * 40, 128, 255], "{name} page {i}");
+            }
+            assert_eq!(book.kind(0), PageKind::Image);
+            assert_eq!(book.page_size(4, &cancel).unwrap(), (30, 40));
+            assert_eq!(book.encoded(0, &cancel).unwrap().mime, "image/png");
+            let chapters = book.chapters(&cancel).unwrap();
+            let chapters: Vec<(&str, usize)> = chapters.iter().map(|c| (c.title.as_str(), c.page)).collect();
+            assert_eq!(chapters, [("Opening", 0), ("Second act", 3)], "{name}");
+            assert!(book.page(5, &cancel).is_err());
+            book.close();
+            assert!(book.page(0, &cancel).unwrap_err().is_cancelled(), "{name}");
         }
-        assert_eq!(book.kind(0), PageKind::Image);
-        assert_eq!(book.page_size(4, &cancel).unwrap(), (30, 40));
-        assert_eq!(book.encoded(0, &cancel).unwrap().mime, "image/png");
-        let chapters = book.chapters(&cancel).unwrap();
-        let chapters: Vec<(&str, usize)> = chapters.iter().map(|c| (c.title.as_str(), c.page)).collect();
-        assert_eq!(chapters, [("Opening", 0), ("Second act", 3)]);
-        assert!(book.page(5, &cancel).is_err());
-        book.close();
-        assert!(book.page(0, &cancel).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn containers_go_by_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        for (fixture_name, renamed) in [("nested.cb7", "seven.cbz"), ("nested.cbt", "tape.cbr"), ("nested.cbz", "zip.cb7")] {
+            let path = dir.path().join(renamed);
+            std::fs::copy(fixture(fixture_name), &path).unwrap();
+            assert_eq!(open_book(&path).len(), 5, "{fixture_name} as {renamed}");
+        }
+    }
+
+    #[test]
+    fn avif_and_jpeg_xl_pages_reach_the_browser() {
+        let (avif, jxl) =
+            (std::fs::read(fixture("pictures/quadrants.avif")).unwrap(), std::fs::read(fixture("pictures/quadrants-rotated.jxl")).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let book = open_book(&write_zip(dir.path(), "modern.cbz", &[("1.avif", &avif), ("2.JXL", &jxl)]));
+        let cancel = Cancel::new();
+        assert_eq!(book.len(), 2);
+        assert_eq!(book.page_size(1, &cancel).unwrap(), (8, 16));
+        let encoded = book.encoded(0, &cancel).unwrap();
+        assert_eq!((&*encoded.bytes, encoded.mime), (avif.as_slice(), "image/avif"));
+        let pixels = book.page(1, &cancel).unwrap();
+        for encoded in [book.encoded(1, &cancel).unwrap(), book.encoded_from(1, &pixels, &cancel).unwrap()] {
+            assert_eq!(encoded.mime, "image/png");
+            assert_eq!(decode(&encoded.bytes, &cancel).unwrap(), *pixels);
+        }
     }
 
     #[test]
@@ -516,5 +585,22 @@ mod tests {
         let huge = vec![b' '; MAX_METADATA_BYTES + 1];
         let book = open_book(&write_zip(dir.path(), "metadata.cbz", &[("page.png", &page), ("ComicInfo.xml", &huge)]));
         assert!(matches!(book.chapters(&Cancel::new()), Err(Error::Limit(_))));
+        assert!(matches!(book.right_to_left(&Cancel::new()), Err(Error::Limit(_))));
+    }
+
+    #[test]
+    fn comic_info_sets_the_reading_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = png(2, 2);
+        let info = br#"<ComicInfo><Manga>YesAndRightToLeft</Manga><Pages><Page Image="0" Bookmark="Start"/></Pages></ComicInfo>"#;
+        let book = open_book(&write_zip(dir.path(), "manga.cbz", &[("page.png", &page), ("ComicInfo.xml", info)]));
+        assert!(book.right_to_left(&Cancel::new()).unwrap());
+        assert_eq!(book.chapters(&Cancel::new()).unwrap().len(), 1, "the outline reads the same file");
+        let book =
+            open_book(&write_zip(dir.path(), "yes.cbz", &[("page.png", &page), ("ComicInfo.xml", b"<ComicInfo><Manga>Yes</Manga></ComicInfo>")]));
+        assert!(!book.right_to_left(&Cancel::new()).unwrap());
+        assert!(!open_book(&fixture("nested.cbz")).right_to_left(&Cancel::new()).unwrap());
+        let book = open_book(&write_zip(dir.path(), "plain.cbz", &[("page.png", &page)]));
+        assert!(!book.right_to_left(&Cancel::new()).unwrap());
     }
 }

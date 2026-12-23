@@ -6,23 +6,39 @@ use yoyomi_core::{Chapter, Error, Result};
 /// The bookmarks of a ComicInfo.xml file, sorted by page. Bookmarks without
 /// a title or outside the book's `pages` drop out.
 pub(super) fn comic_info(xml: &[u8], pages: usize) -> Result<Vec<Chapter>> {
-    let invalid = |error: &dyn std::fmt::Display| Error::Format(format!("ComicInfo.xml: {error}"));
+    parse(xml, |root| {
+        let mut chapters = Vec::new();
+        let bookmarks = root.children().filter(|n| n.has_tag_name("Pages")).flat_map(|n| n.children()).filter(|n| n.has_tag_name("Page"));
+        for page in bookmarks {
+            let image: i64 = page.attribute("Image").unwrap_or("0").trim().parse().map_err(|e| invalid(&e))?;
+            let title = page.attribute("Bookmark").unwrap_or_default();
+            match usize::try_from(image) {
+                Ok(page) if page < pages && !title.trim().is_empty() => chapters.push(Chapter { title: title.into(), page, depth: 0 }),
+                _ => {}
+            }
+        }
+        chapters.sort_by_key(|chapter| chapter.page);
+        Ok(chapters)
+    })
+}
+
+/// Whether a ComicInfo.xml file says the comic reads right to left: only
+/// `<Manga>YesAndRightToLeft</Manga>` does, as `Yes` leaves the direction
+/// open.
+pub(super) fn right_to_left(xml: &[u8]) -> Result<bool> {
+    parse(xml, |root| Ok(root.children().any(|n| n.has_tag_name("Manga") && n.text().is_some_and(|text| text.trim() == "YesAndRightToLeft"))))
+}
+
+fn invalid(error: &dyn std::fmt::Display) -> Error {
+    Error::Format(format!("ComicInfo.xml: {error}"))
+}
+
+/// Parses a ComicInfo.xml file and hands `read` its root element.
+fn parse<T>(xml: &[u8], read: impl FnOnce(roxmltree::Node) -> Result<T>) -> Result<T> {
     let text = std::str::from_utf8(xml).map_err(|e| invalid(&e))?;
     let text = without_doctype(text.trim_start_matches('\u{feff}')).ok_or_else(|| invalid(&"unterminated DOCTYPE"))?;
     let document = roxmltree::Document::parse(&text).map_err(|e| invalid(&e))?;
-    let mut chapters = Vec::new();
-    let bookmarks =
-        document.root_element().children().filter(|n| n.has_tag_name("Pages")).flat_map(|n| n.children()).filter(|n| n.has_tag_name("Page"));
-    for page in bookmarks {
-        let image: i64 = page.attribute("Image").unwrap_or("0").trim().parse().map_err(|e| invalid(&e))?;
-        let title = page.attribute("Bookmark").unwrap_or_default();
-        match usize::try_from(image) {
-            Ok(page) if page < pages && !title.trim().is_empty() => chapters.push(Chapter { title: title.into(), page, depth: 0 }),
-            _ => {}
-        }
-    }
-    chapters.sort_by_key(|chapter| chapter.page);
-    Ok(chapters)
+    read(document.root_element())
 }
 
 /// `text` without its DOCTYPE declaration, internal subset included, or
@@ -116,6 +132,16 @@ mod tests {
         for unterminated in ["<!DOCTYPE ComicInfo [ <ComicInfo/>", "<!DOCTYPE ComicInfo \"<ComicInfo/>", "<!DOCTYPE ComicInfo [<!-- ]><ComicInfo/>"] {
             assert!(comic_info(unterminated.as_bytes(), 1).unwrap_err().to_string().contains("unterminated DOCTYPE"), "{unterminated}");
         }
+    }
+
+    #[test]
+    fn only_yes_and_right_to_left_reads_right_to_left() {
+        let manga = |value: &str| right_to_left(format!("<ComicInfo><Manga>{value}</Manga></ComicInfo>").as_bytes()).unwrap();
+        assert!(manga("YesAndRightToLeft") && manga(" YesAndRightToLeft\n"));
+        assert!(!manga("Yes") && !manga("No") && !manga("Unknown") && !manga(""));
+        assert!(!right_to_left(b"<ComicInfo/>").unwrap());
+        assert!(!right_to_left(b"<ComicInfo><Pages><Manga>YesAndRightToLeft</Manga></Pages></ComicInfo>").unwrap(), "a nested element");
+        assert!(right_to_left(b"<ComicInfo><Manga>").is_err());
     }
 
     #[test]

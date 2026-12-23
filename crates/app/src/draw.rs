@@ -4,9 +4,11 @@
 use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::{Buffer, Cell, CellDiffOption};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::{Frame, Terminal};
@@ -20,8 +22,11 @@ use crate::search;
 /// The shortcut tips on the right of the status bar.
 const TIPS: &str = "j/k page e in-browser s spread R rotate tab chapters  ? help  q quit ";
 
+/// The tips on the start screen.
+const START_TIPS: &str = "enter open  o browse  d remove  ? help  q quit ";
+
 const HELP: &str = "\
-yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)
+yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)
 Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon needs images).
 
   j / k          next / prev page or spread (webtoon: one viewport; 2j for two)
@@ -34,6 +39,7 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   w              switch pane
   v              toggle split          (keeps the active pane)
   s              toggle two-page spread (single pane)
+  m              toggle right to left spreads, as manga reads (the book sets the default)
   tab            chapter menu          (book headings, ComicInfo.xml or folders)
   b              toggle bookmark on this page
   F              bookmarks menu
@@ -45,6 +51,7 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   0              reset zoom
   arrows         pan while zoomed · scroll plain-text pages
   /              search: book text, OCR (tesseract) for images · n / p next / prev hit
+  esc            end the search and its marks (hits on book and PDF pages show yellow)
   mouse wheel    next / prev page (webtoon: scroll)
   mouse          drag selects and copies text on book and PDF pages · click follows a link,
                  hovering shows where it goes, right click copies it without tracking parameters
@@ -53,8 +60,8 @@ Book text: images with kitty or sixel graphics, plain text elsewhere (webtoon ne
   e              open current book in browser (127.0.0.1:5xxxx)
   r              re-render
   ?              this help · any key to close
-  q / ctrl+c     clear saved positions and quit
-  Q              save reading positions and quit";
+  q / ctrl+c     save reading positions and quit
+  Q              forget the positions of the open books and quit";
 
 /// Begins and ends a synchronized update: the terminal shows the frame whole.
 const BEGIN_UPDATE: &[u8] = b"\x1b[?2026h";
@@ -269,6 +276,12 @@ pub fn draw(app: &App, frame: &mut Frame) -> Vec<Paint> {
         menu.draw(buf, area);
         return Vec::new();
     }
+    if app.on_start() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        app.start.draw(buf, Rect { height: area.height.saturating_sub(1), ..area }, now);
+        status(buf, app, area.height.saturating_sub(1), area.width);
+        return Vec::new();
+    }
     let (body_top, body_rows) = if app.zen { (0, area.height) } else { (1, area.height.saturating_sub(2)) };
     let dim = Style::new().add_modifier(Modifier::DIM);
     if !app.zen || app.search_line.is_some() {
@@ -287,20 +300,21 @@ pub fn draw(app: &App, frame: &mut Frame) -> Vec<Paint> {
         let errors = app.body_errors(i);
         let spread_errors = app.spread_errors(i);
         let image = app.scene_box(i);
+        let term = app.search_term(i);
         match app.shown(i) {
             Some(shown) if !spread_errors.is_empty() => {
-                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell)));
+                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell, term)));
                 for (half, text) in spread_errors {
                     center(buf, half, middle, &text, error);
                 }
             }
             _ if !errors.is_empty() => center(buf, columns, middle, &errors.join("; "), error),
             Some(shown) if shown.scene.layers.iter().any(|layer| image.shows(layer, area.bottom())) => {
-                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell)));
+                paints.extend(shown.scene.layers.iter().filter_map(|layer| draw_layer(buf, image, layer, app.sixel_fresh, cell, term)));
             }
             _ if app.empty(i) => center(buf, columns, middle, "no book", dim),
-            // A spread shows its loading text in its left half.
-            _ => center(buf, app.spread_halves(i).map_or(columns, |[left, _]| left), middle, "loading…", dim),
+            // A spread shows its loading text in the half of its first page.
+            _ => center(buf, app.spread_halves(i).map_or(columns, |[first, _]| first), middle, "loading…", dim),
         }
     }
     // The separator between split panes, beside the titles and bodies.
@@ -352,7 +366,8 @@ fn help(buf: &mut Buffer, page: usize) {
 /// cell, it is written again over the old pixels. A sixel image that
 /// `ImageBox::shows` refuses draws nothing. A kitty slice leaves the cells it
 /// covers, `cell` pixels each, blank for the placement `write_frame` sends.
-fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: bool, cell: CellSize) -> Option<Paint> {
+/// Plain text shows the matches of the search `term` reversed.
+fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: bool, cell: CellSize, term: &str) -> Option<Paint> {
     let color = |Rgb(r, g, b): Rgb| Color::Rgb(r, g, b);
     match layer {
         Layer::KittyRows { id, cols, src_row, rows, at } => {
@@ -394,8 +409,17 @@ fn draw_layer(buf: &mut Buffer, image: ImageBox, layer: &Layer, sixel_fresh: boo
             if x >= buf.area.right() {
                 return None;
             }
-            for (row, line) in (image.y + at.row..bottom).zip(lines.iter()) {
-                buf.set_stringn(image.x + at.col, row, line, usize::from(image.cols.saturating_sub(at.col)), Style::new());
+            let marks = yoyomi_search::find_in_lines(lines.iter().map(|line| (line.as_str(), true)), term);
+            for (n, (row, line)) in (image.y + at.row..bottom).zip(lines.iter()).enumerate() {
+                let (mut x, mut from, end) = (x, 0, x.saturating_add(image.cols.saturating_sub(at.col)));
+                let byte = |rune: usize| line.char_indices().nth(rune).map_or(line.len(), |(i, _)| i);
+                let marked =
+                    marks.iter().filter(|(marked, _)| *marked == n).flat_map(|(_, runes)| [(byte(runes.start), false), (byte(runes.end), true)]);
+                for (to, reversed) in marked.chain([(line.len(), false)]) {
+                    let (to, style) = (to.max(from), if reversed { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() });
+                    (x, _) = buf.set_stringn(x, row, &line[from..to], usize::from(end.saturating_sub(x)), style);
+                    from = to;
+                }
             }
         }
         _ => {}
@@ -424,9 +448,10 @@ fn status(buf: &mut Buffer, app: &App, y: u16, cols: u16) {
         return;
     }
     let left = safe_text(&app.status_left());
-    let gap = usize::from(cols).checked_sub(width(&left) + width(TIPS)).filter(|&gap| gap >= 1);
+    let tips = if app.on_start() { START_TIPS } else { TIPS };
+    let gap = usize::from(cols).checked_sub(width(&left) + width(tips)).filter(|&gap| gap >= 1);
     let line = match gap {
-        Some(gap) => format!("{left}{}{TIPS}", " ".repeat(gap)),
+        Some(gap) => format!("{left}{}{tips}", " ".repeat(gap)),
         None => truncate(&left, cols),
     };
     buf.set_stringn(0, y, line, usize::from(cols), Style::new().add_modifier(Modifier::DIM));
@@ -624,20 +649,20 @@ pub(crate) mod tests {
         keys(&mut app, "?");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..40).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert_eq!(rows[3], "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
-        assert!(rows[36].starts_with("Q              save reading positions"), "{rows:#?}");
+        assert_eq!(rows[2], "yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)", "{rows:#?}");
+        assert!(rows[37].starts_with("Q              forget the positions"), "{rows:#?}");
         assert!(rows.contains(&"+ / -          zoom in / out (webtoon, theater: longer / shorter glide)".to_owned()), "{rows:#?}");
         assert!(rows.contains(&"[ / ]          theater: narrower / wider pages".to_owned()), "{rows:#?}");
         assert!(!rows.iter().any(|row| row.starts_with("page ")));
 
         app.rows = 24;
         let (buf, _) = render(&app);
-        assert_eq!(row(&buf, 0).trim(), "yy: terminal reader (.cbz/.cbr/.epub/.fb2/.docx/.doc/.pdf/.djvu)");
+        assert_eq!(row(&buf, 0).trim(), "yy: terminal reader (.cbz/.cbr/.cb7/.cbt/.epub/.fb2/.docx/.doc/.pdf/.djvu)");
         assert_eq!(row(&buf, 23).trim(), "page 1 of 2 · any key for the next");
         keys(&mut app, " ");
         let (buf, _) = render(&app);
         let rows: Vec<String> = (0..24).map(|y| row(&buf, y).trim().to_owned()).collect();
-        assert!(rows[..23].iter().any(|row| row.starts_with("Q              save reading positions")), "{rows:#?}");
+        assert!(rows[..23].iter().any(|row| row.starts_with("Q              forget the positions")), "{rows:#?}");
         assert_eq!(rows[23], "page 2 of 2 · any key to close");
     }
 
@@ -819,6 +844,20 @@ pub(crate) mod tests {
         app.apply(Update { shown: Some(Shown { page: 2, scene: Scene::default(), errors: vec!["page 3: corrupt".into()] }), ..Update::default() });
         let (buf, _) = render(&app);
         assert_eq!(row(&buf, 11)[..40].trim(), "page 3: corrupt");
+
+        // Right to left, the halves trade places: the spread loads on the
+        // right, and a lone last page stands there.
+        let mut app = reader(3);
+        keys(&mut app, "sm");
+        assert_eq!(row(&render(&app).0, 11)[40..].trim(), "loading…", "a spread loads in the half of its first page");
+        let right = Layer::Text { lines: vec!["right".to_owned()].into(), at: At { col: 40, row: 0 } };
+        app.apply(shown(vec![right], vec!["page 2: corrupt".into()]));
+        let middle = row(&render(&app).0, 11);
+        assert_eq!((middle[..40].trim(), middle[40..].trim()), ("page 2: corrupt", ""));
+        keys(&mut app, "j");
+        app.apply(Update { shown: Some(Shown { page: 2, scene: Scene::default(), errors: vec!["page 3: corrupt".into()] }), ..Update::default() });
+        let middle = row(&render(&app).0, 11);
+        assert_eq!((middle[..40].trim(), middle[40..].trim()), ("", "page 3: corrupt"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! ```text
 //! yy one.cbz            read one book
 //! yy one.cbz two.cbr    split screen, two books side by side
-//! yy                    start with an empty pane; press o to open
+//! yy                    list the books read last; o opens a file
 //! yy -c book ...        check books and exit
 //! ```
 
@@ -16,10 +16,12 @@ mod picker;
 mod search;
 mod select;
 mod shot;
+mod start;
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -32,13 +34,16 @@ use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as Input, 
 use crossterm::execute;
 use crossterm::terminal::{EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
+use signal_hook::consts::{SIGHUP, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 use yoyomi_core::{CellSize, ImageIds, Renderer, RendererKind};
 use yoyomi_formats::Opened;
 use yoyomi_render::{Terminal, cell_size, detect, needs_probe, probe};
 use yoyomi_state::{Bookmarks, Positions, Settings};
 use yoyomi_view::{Resident, ViewEvent};
 
-use crate::app::{App, Event};
+use crate::app::{App, Event, Quit};
 
 /// Books lay out through many small allocations on several threads, which
 /// musl's allocator, in the static release builds, serves one at a time.
@@ -52,10 +57,11 @@ yy reads comics and books in the terminal.
 usage:
   yy [flags] [book [book2]]   one book, or two side by side
   yy -c book [book ...]       check books and exit
-  yy                          start empty; press o to open a file
+  yy                          list the books read last; o opens a file
 
-formats: .cbz/.zip, .cbr/.rar, .epub, .fb2/.fb2.zip, .docx (built in);
-         .pdf (poppler), .djvu (djvulibre), .doc (antiword);
+formats: .cbz/.zip, .cbr/.rar, .cb7/.7z, .cbt/.tar, .epub, .fb2/.fb2.zip,
+         .docx (built in); .pdf (poppler), .djvu (djvulibre), .doc (antiword);
+         pages in JPEG, PNG, GIF, WebP, BMP, AVIF or JPEG XL;
          the format is detected by signature
 
 flags:
@@ -249,6 +255,7 @@ fn read(books: &[PathBuf], force: Option<RendererKind>) -> ExitCode {
         }
         hook(info);
     }));
+    forward_signals(events.clone());
     thread::spawn(move || forward_input(crossterm::event::read, Instant::now, &events));
     app.open_books(books);
     // `f` leaves the terminal for the native window, which hands back to it
@@ -269,14 +276,30 @@ fn read(books: &[PathBuf], force: Option<RendererKind>) -> ExitCode {
             break Err(io::Error::new(error.kind(), format!("raw mode: {error}")));
         }
     };
-    if let Err(error) = result {
-        eprintln!("yy: {error}");
-        return ExitCode::from(1);
+    // A terminal that failed or went away keeps the place as `q` does. Its
+    // stderr may be gone too, which `eprintln!` would panic on.
+    app.quit.get_or_insert(Quit::Save);
+    let unsaved = app.finish();
+    let failed = result.is_err();
+    for error in result.err().map(|error| error.to_string()).into_iter().chain(unsaved) {
+        let _ = writeln!(io::stderr(), "yy: {error}");
     }
-    if let Some(error) = app.finish() {
-        eprintln!("yy: {error}");
-    }
-    ExitCode::SUCCESS
+    if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
+/// Ends the loop when the terminal closes (SIGHUP) or the system asks the
+/// reader to end (SIGTERM). A second signal ends the process at once, as
+/// without this, so a loop that hangs cannot hold it. The macOS window holds
+/// the loop until it closes, and saves the place then.
+fn forward_signals(events: Sender<Event>) {
+    let Ok(mut signals) = Signals::new([SIGHUP, SIGTERM]) else { return };
+    thread::spawn(move || {
+        for (n, signal) in signals.forever().enumerate() {
+            if n > 0 || events.send(Event::Closed).is_err() {
+                let _ = emulate_default_handler(signal);
+            }
+        }
+    });
 }
 
 /// Takes over the terminal, already in raw mode, and runs the event loop
@@ -285,13 +308,29 @@ fn read(books: &[PathBuf], force: Option<RendererKind>) -> ExitCode {
 /// turn of the loop takes the terminal's size and writes a frame.
 fn run(app: &mut App, received: &Receiver<Event>, view_received: &Receiver<ViewEvent>) -> io::Result<()> {
     execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-    let mut terminal = ratatui::Terminal::new(CrosstermBackend::new(BufWriter::new(io::stdout())))?;
+    // Dropping it would show the cursor, which `restore` does, and panic on a
+    // closed terminal, whose stderr takes no message either.
+    let mut terminal = ManuallyDrop::new(ratatui::Terminal::new(CrosstermBackend::new(BufWriter::new(io::stdout())))?);
+    let result = turns(&mut terminal, app, received, view_received);
+    if result.is_ok() && terminal.show_cursor().is_ok() {
+        drop(ManuallyDrop::into_inner(terminal));
+    }
+    result
+}
+
+/// The event loop of `run`.
+fn turns(
+    terminal: &mut ratatui::Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
+    app: &mut App,
+    received: &Receiver<Event>,
+    view_received: &Receiver<ViewEvent>,
+) -> io::Result<()> {
     loop {
         if let Some(error) = app.input_error.take() {
             return Err(io::Error::new(error.kind(), format!("read terminal input: {error}")));
         }
         follow_size(app, crossterm::terminal::size(), cell_size(app.probed()));
-        draw::write_frame(&mut terminal, app)?;
+        draw::write_frame(terminal, app)?;
         if app.quit.is_some() || app.native.is_some() {
             return Ok(());
         }

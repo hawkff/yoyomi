@@ -26,6 +26,8 @@ pub struct State {
     pub zoom: f64,
     pub center: (f64, f64),
     pub spread: bool,
+    /// A spread puts `page` on the right, as manga reads.
+    pub right_to_left: bool,
     pub invert: bool,
     /// How long a move takes in webtoon mode, in milliseconds; 0 moves at
     /// once.
@@ -45,6 +47,7 @@ impl Default for State {
             zoom: 1.0,
             center: (0.5, 0.5),
             spread: false,
+            right_to_left: false,
             invert: false,
             glide_ms: 280,
             theater_width: 100,
@@ -55,10 +58,10 @@ impl Default for State {
 /// How the window closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `q` or the close button: forget the saved positions and quit.
-    Clear,
-    /// `Q`: save the positions and quit.
+    /// `q` or the close button: save the positions and quit.
     Save,
+    /// `Q`: forget the saved positions and quit.
+    Clear,
     /// `f`: go back to the terminal.
     Return,
 }

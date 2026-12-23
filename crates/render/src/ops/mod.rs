@@ -115,22 +115,36 @@ pub fn invert(image: &mut RgbaImage) {
     }
 }
 
-/// Tints `rects`, given as fractions of `image`, halfway toward light blue, so
-/// text under a selection stays legible on plain and inverted pages.
-pub fn highlight(image: &mut RgbaImage, rects: &[PageRect]) {
-    const TINT: [u16; 3] = [128, 176, 255];
+/// The light blue of a text selection.
+pub const SELECTION_TINT: [u16; 3] = [128, 176, 255];
+/// The warm yellow of the words a search found, apart from the selection's
+/// blue on plain and inverted pages.
+pub const MARK_TINT: [u16; 3] = [255, 200, 0];
+
+/// Tints `rects`, given as fractions of `image`, halfway toward `tint`, so
+/// text under a selection or a search mark stays legible on plain and
+/// inverted pages. Pixels inside `kept` stay as they are, so a selection
+/// tinted there later halves the contrast only once.
+pub fn highlight(image: &mut RgbaImage, rects: &[PageRect], tint: [u16; 3], kept: &[PageRect]) {
     let (w, h) = image.dimensions();
     // Pixels the rectangle touches at all count as inside it.
-    let span = |a: f64, b: f64, size: u32| {
-        let size = f64::from(size);
-        ((a.min(b) * size).floor().clamp(0.0, size) as u32, (a.max(b) * size).ceil().clamp(0.0, size) as u32)
+    let pixels = |rect: &PageRect| {
+        let span = |a: f64, b: f64, size: u32| {
+            let size = f64::from(size);
+            (a.min(b) * size).floor().clamp(0.0, size) as u32..(a.max(b) * size).ceil().clamp(0.0, size) as u32
+        };
+        (span(rect.x0, rect.x1, w), span(rect.y0, rect.y1, h))
     };
+    let kept: Vec<_> = kept.iter().map(pixels).collect();
     for rect in rects {
-        let ((x0, x1), (y0, y1)) = (span(rect.x0, rect.x1, w), span(rect.y0, rect.y1, h));
-        for y in y0..y1 {
-            for x in x0..x1 {
+        let (xs, ys) = pixels(rect);
+        for y in ys {
+            for x in xs.clone() {
+                if kept.iter().any(|(kx, ky)| kx.contains(&x) && ky.contains(&y)) {
+                    continue;
+                }
                 let pixel = image.get_pixel_mut(x, y);
-                for (c, t) in pixel.0.iter_mut().zip(TINT) {
+                for (c, t) in pixel.0.iter_mut().zip(tint) {
                     *c = ((u16::from(*c) + t) / 2) as u8;
                 }
             }
@@ -140,17 +154,19 @@ pub fn highlight(image: &mut RgbaImage, rects: &[PageRect]) {
 
 /// Applies a transform's highlights, quarter turns and zoom crop to `page`.
 /// Returns the image to render and whether the renderer still has to invert
-/// it, which costs less after scaling. With highlights, the page inverts
-/// first, so the tint lands on the inverted colors.
+/// it, which costs less after scaling. With highlights or marks, the page
+/// inverts first, so the tint lands on the inverted colors, and a selection
+/// shows instead of the marks where they meet.
 pub fn apply(page: &Pixels, transform: &Transform) -> (Pixels, bool) {
-    let highlights = !transform.highlights.is_empty();
+    let highlights = !transform.highlights.is_empty() || !transform.marks.is_empty();
     let mut changed: Option<RgbaImage> = None;
     if highlights {
         let mut image = RgbaImage::clone(page);
         if transform.invert {
             invert(&mut image);
         }
-        highlight(&mut image, &transform.highlights);
+        highlight(&mut image, &transform.marks, MARK_TINT, &transform.highlights);
+        highlight(&mut image, &transform.highlights, SELECTION_TINT, &[]);
         changed = Some(image);
     }
     if transform.quarter_turns & 3 != 0 {
@@ -296,12 +312,35 @@ mod tests {
         let mut image = RgbaImage::from_pixel(4, 4, Rgba([255, 255, 255, 255]));
         image.put_pixel(0, 0, Rgba([0, 0, 0, 255]));
         let rects = [PageRect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 0.25 }, PageRect { x0: 0.75, y0: 0.75, x1: 2.25, y1: 2.25 }];
-        highlight(&mut image, &rects);
+        highlight(&mut image, &rects, SELECTION_TINT, &[]);
         assert_eq!(*image.get_pixel(0, 0), Rgba([64, 88, 127, 255]));
         assert_eq!(*image.get_pixel(1, 0), Rgba([191, 215, 255, 255]));
         assert_eq!(*image.get_pixel(2, 0), Rgba([255, 255, 255, 255]));
         assert_eq!(*image.get_pixel(0, 1), Rgba([255, 255, 255, 255]));
         assert_eq!(*image.get_pixel(3, 3), Rgba([191, 215, 255, 255]));
+    }
+
+    #[test]
+    fn search_marks_stay_apart_from_the_selection() {
+        // A white page with black text in its left column, plain and inverted.
+        let mut image = RgbaImage::from_pixel(4, 1, Rgba([255, 255, 255, 255]));
+        image.put_pixel(0, 0, Rgba([0, 0, 0, 255]));
+        let page: Pixels = Arc::new(image);
+        let whole: Arc<[PageRect]> = Arc::from([PageRect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }]);
+        let left: Arc<[PageRect]> = Arc::from([PageRect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 }]);
+        for invert in [false, true] {
+            let marked = apply(&page, &Transform { invert, marks: whole.clone(), ..Transform::default() }).0;
+            let selected = apply(&page, &Transform { invert, highlights: whole.clone(), ..Transform::default() }).0;
+            for x in 0..2 {
+                let ([r, g, b, _], [sr, _, sb, _]) = (marked.get_pixel(x, 0).0, selected.get_pixel(x, 0).0);
+                assert!(r > b + 90 && g > b + 90, "marks are yellow, inverted {invert}: {:?}", marked.get_pixel(x, 0));
+                assert!(sb > sr + 50, "the selection is blue, inverted {invert}");
+            }
+            // A selection over part of the marks shows as it would alone.
+            let both = apply(&page, &Transform { invert, marks: whole.clone(), highlights: left.clone(), ..Transform::default() }).0;
+            assert_eq!((both.get_pixel(0, 0), both.get_pixel(1, 0)), (selected.get_pixel(0, 0), selected.get_pixel(1, 0)));
+            assert_eq!(both.get_pixel(3, 0), marked.get_pixel(3, 0));
+        }
     }
 
     #[test]
@@ -326,6 +365,7 @@ mod tests {
             center: (1.0, 0.0),
             invert: true,
             highlights: vec![PageRect { x0: 0.0, y0: 0.0, x1: 0.25, y1: 0.5 }].into(),
+            marks: Arc::from([]),
         };
         let (got, renderer_inverts) = apply(&page, &transform);
         assert!(!renderer_inverts);

@@ -3,7 +3,8 @@
 //! hovering names where a link goes and a right click copies it.
 //!
 //! Text layers load on job threads the first time the mouse moves over or
-//! presses a page, so the input loop never waits for pdftotext. An action on
+//! presses a page, or a search marks its words, so the input loop never
+//! waits for pdftotext. An action on
 //! a page whose layer is still loading runs once it arrives, unless newer
 //! input came first.
 
@@ -22,7 +23,7 @@ use yoyomi_core::{Book, Cancel, Grid, Jobs, Layer, Link, PageCache, PageKind, Pa
 use yoyomi_view::Shown;
 
 use self::clipboard::{COPIES, Session, open_url, osc52};
-use self::text::{link_at, select};
+use self::text::{link_at, marks, select};
 use self::url::clean_url;
 use crate::app::{Event, ImageBox};
 
@@ -79,8 +80,9 @@ impl View {
 /// The pages of `shown` that `selectable` accepts, where the image box puts
 /// them on a screen of `screen_rows` rows; a sixel image the draw leaves out
 /// has none. A frame that starts right of the middle shows the second page
-/// of a spread; a single page sits centered and starts left of it.
-pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, selectable: impl Fn(usize) -> bool) -> Vec<Slot> {
+/// of a spread, or the first one in a `right_to_left` spread; a single page
+/// sits centered and starts left of it.
+pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, right_to_left: bool, selectable: impl Fn(usize) -> bool) -> Vec<Slot> {
     let half = image.cols.saturating_sub(1) / 2;
     let mut slots = Vec::new();
     for layer in shown.scene.layers.iter().filter(|layer| image.shows(layer, screen_rows)) {
@@ -89,7 +91,7 @@ pub(crate) fn slots(shown: &Shown, image: ImageBox, screen_rows: u16, selectable
             Layer::Sixel { grid, at, .. } | Layer::Cells { grid, at, .. } => (*at, *grid),
             _ => continue,
         };
-        let page = shown.page + usize::from(at.col > half);
+        let page = shown.page + usize::from((at.col > half) != right_to_left);
         let cols = grid.cols.min(image.cols.saturating_sub(at.col));
         let rows = grid.rows.min(image.rows.saturating_sub(at.row));
         if cols > 0 && rows > 0 && selectable(page) {
@@ -220,6 +222,13 @@ impl Select {
             (Some(selection), Some(Some(layer))) if selection.page == page => select(layer, selection.from, selection.to).1.into(),
             _ => Arc::from([]),
         }
+    }
+
+    /// The rectangles of the matches of `term` on `page`, once its layer is
+    /// loaded and holds any.
+    pub(crate) fn marks(&self, page: usize, term: &str) -> Option<Arc<[PageRect]>> {
+        let Some(Some(layer)) = self.layers.get(&page) else { return None };
+        Some(marks(layer, term)).filter(|rects| !rects.is_empty()).map(Arc::from)
     }
 
     pub(crate) fn mouse(&mut self, mouse: MouseEvent, view: &View) -> Outcome {
@@ -369,7 +378,7 @@ impl Select {
     }
 
     /// Starts loading the layer of `page` unless it is loaded or loading.
-    fn load(&mut self, page: usize) {
+    pub(crate) fn load(&mut self, page: usize) {
         if self.layers.contains_key(&page) || self.loading.contains_key(&page) {
             return;
         }

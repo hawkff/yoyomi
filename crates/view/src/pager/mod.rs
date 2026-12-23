@@ -9,7 +9,8 @@ use crossbeam_channel::Sender;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use yoyomi_core::{
-    At, Book, Cancel, Frame, Grid, ImageId, Jobs, Layer, PageCache, PageKind, Priority, Renderer, RendererKind, Result, Transform, Upload, fit_box,
+    At, Book, Cancel, Frame, Grid, ImageId, Jobs, Layer, PageCache, PageKind, PageRect, Priority, Renderer, RendererKind, Result, Transform, Upload,
+    fit_box,
 };
 use yoyomi_render::MAX_CELLS;
 
@@ -34,6 +35,8 @@ pub struct PageRequest {
     pub page: usize,
     /// Show `page` and `page + 1` side by side.
     pub spread: bool,
+    /// A spread puts `page` on the right and `page + 1` on the left.
+    pub right_to_left: bool,
     /// The body the pages are placed in: the pane below its title. A spread
     /// halves it into one slot per page, and each page sits centered in its
     /// slot.
@@ -45,6 +48,9 @@ pub struct PageRequest {
     /// The page `transform.highlights` belong to; the other pages render
     /// without them.
     pub selected_page: usize,
+    /// The search marks of the pages shown and of the ones rendered ahead,
+    /// by page, in place of `transform.marks`; pages left out have none.
+    pub marks: Vec<(usize, Arc<[PageRect]>)>,
     /// Rows a plain-text page scrolls down; see `Pager::text_rows`.
     pub text_top: usize,
 }
@@ -269,7 +275,8 @@ impl Pager {
     /// the gap, and both pages fit the left slot's width. Each page fits its
     /// slot less the margin. The gap is one cell, or for the pixels of the
     /// native window a 300th of the width within 2 to 8. A spread on the last
-    /// page shows that page on the left.
+    /// page shows that page on the left, or right to left on the right. The
+    /// slots come in page order either way.
     fn slots(&self, request: &PageRequest) -> Vec<Slot> {
         let Grid { cols, rows } = request.grid;
         let fit = |cols: u16| Grid::new(cols.saturating_sub(request.margin.cols).max(1), rows.saturating_sub(request.margin.rows).max(1));
@@ -281,6 +288,7 @@ impl Pager {
             transform: Transform {
                 invert: request.transform.invert && self.book.can_invert(page),
                 highlights: if page == request.selected_page { request.transform.highlights.clone() } else { Arc::from([]) },
+                marks: request.marks.iter().find(|(marked, _)| *marked == page).map_or_else(|| Arc::from([]), |(_, marks)| marks.clone()),
                 ..request.transform.clone()
             },
             kind: self.renderer.kind(),
@@ -291,9 +299,11 @@ impl Pager {
         let gap = if self.renderer.kind() == RendererKind::Native { (cols / 300).clamp(2, 8) } else { 1 };
         let half = cols.saturating_sub(gap) / 2;
         let max = fit(half);
-        let mut slots = vec![Slot { key: key(request.page, max), col: 0, cols: half, rows }];
+        let (left, right) = ((0, half), (half + gap, cols.saturating_sub(half + gap)));
+        let (first, second) = if request.right_to_left { (right, left) } else { (left, right) };
+        let mut slots = vec![Slot { key: key(request.page, max), col: first.0, cols: first.1, rows }];
         if request.page + 1 < self.book.len() {
-            slots.push(Slot { key: key(request.page + 1, max), col: half + gap, cols: cols.saturating_sub(half + gap), rows });
+            slots.push(Slot { key: key(request.page + 1, max), col: second.0, cols: second.1, rows });
         }
         slots
     }

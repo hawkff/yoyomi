@@ -114,7 +114,7 @@ define_class!(
         /// The close button closes as `q` does.
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> bool {
-            self.close(Action::Clear);
+            self.close(Action::Save);
             false
         }
     }
@@ -406,7 +406,7 @@ pub(crate) fn run(book: Arc<PageCache>, jobs: Jobs, state: State, link_at: LinkA
     });
     app.run();
 
-    view.end(Action::Clear);
+    view.end(Action::Save);
     VIEW.with(|slot| slot.borrow_mut().take());
     window.setDelegate(None);
     window.setContentView(None);

@@ -1,7 +1,7 @@
-//! Hit testing on a text layer: the link under a point and the text between
-//! two points, in page fractions.
+//! Hit testing on a text layer: the link under a point, the text between
+//! two points and the words a search found, in page fractions.
 
-use yoyomi_core::{Link, PageRect, TextLayer, TextLine};
+use yoyomi_core::{Link, PageRect, TextBox, TextLayer, TextLine};
 
 /// The line whose box holds a point, else the nearest; ties go to the
 /// earlier line in reading order. Lines without word boxes span the page.
@@ -84,9 +84,32 @@ pub(crate) fn select(layer: &TextLayer, from: (f64, f64), to: (f64, f64)) -> (St
     (text.trim_matches(' ').to_owned(), rects)
 }
 
+/// The rectangles of the matches of `term`, in the form `Search::term`
+/// gives, one per line a match covers; a match inside a word covers the
+/// boxes of its runes alone.
+pub(crate) fn marks(layer: &TextLayer, term: &str) -> Vec<PageRect> {
+    let lines = layer.lines.iter().map(|line| (line.text.as_str(), line.end));
+    let mut rects = Vec::new();
+    for (n, runes) in yoyomi_search::find_in_lines(lines, term) {
+        let line = &layer.lines[n];
+        let matched = |b: &TextBox| b.index < runes.end && b.index + b.count > runes.start;
+        // Where the direction changes, runes side by side in the text can lie
+        // apart on the page, with others between them.
+        let mut boxes: Vec<&TextBox> = line.boxes.iter().collect();
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        for run in boxes.chunk_by(|a, b| matched(a) == matched(b)).filter(|run| matched(run[0])) {
+            let x1 = run.iter().fold(run[0].x1, |x1, b| x1.max(b.x1));
+            rects.push(PageRect { x0: run[0].x0, y0: line.top, x1, y1: line.bottom });
+        }
+    }
+    // Two matches in one PDF word cover the same box, which would tint twice.
+    rects.dedup();
+    rects
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use yoyomi_core::{LinkSpan, TextBox};
+    use yoyomi_core::LinkSpan;
 
     use super::*;
 
@@ -155,6 +178,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn marks_cover_the_boxes_of_each_match() {
+        let layer = page();
+        let box_of = |line: usize, word: usize| {
+            let (line, b) = (&layer.lines[line], layer.lines[line].boxes[word]);
+            PageRect { x0: b.x0, y0: line.top, x1: b.x1, y1: line.bottom }
+        };
+        // A phrase over a line break marks a rectangle on each line.
+        assert_eq!(marks(&layer, "reader visit"), [box_of(0, 1), box_of(1, 0)]);
+        // Inside a word, word boxes mark the whole word; once each.
+        assert_eq!(marks(&layer, "a"), [box_of(0, 1), box_of(1, 1), box_of(2, 1)]);
+        assert_eq!(marks(&layer, "e"), [box_of(0, 0), box_of(0, 1), box_of(1, 1), box_of(2, 0), box_of(2, 1)]);
+        assert!(marks(&layer, "absent").is_empty() && marks(&layer, "").is_empty());
+        // Boxes of single runes mark only the runes of the match.
+        let mut glyphs = line(&["x", "y", "z"], 0.1, true, Vec::new());
+        glyphs.text = "xyz".into();
+        glyphs.boxes.iter_mut().enumerate().for_each(|(i, b)| b.index = i);
+        let xyz = TextLayer { lines: vec![glyphs] };
+        let boxes = &xyz.lines[0].boxes;
+        assert_eq!(marks(&xyz, "yz").iter().map(|rect| (rect.x0, rect.x1)).collect::<Vec<_>>(), [(boxes[1].x0, boxes[2].x1)]);
+    }
+
+    #[test]
     fn points_pick_lines_of_their_own_column() {
         // The right column sits half a line lower, so its lines end below the left column's.
         let right = |words: &[&str], top: f64, links: Vec<LinkSpan>| {
@@ -176,5 +221,20 @@ pub(crate) mod tests {
         let (end_x, end_y) = middle(&layer, 3, 1);
         assert_eq!(select(&layer, (x - 0.05, y), (end_x + 0.05, end_y)).0, "c1 c2\nd1 d2", "a drag in the right column");
         assert_eq!(select(&layer, (0.0, 0.0), (1.0, 1.0)).0, "a1 a2\nb1 b2\nc1 c2\nd1 d2", "columns keep the layer's order");
+    }
+
+    #[test]
+    fn marks_leave_out_the_glyphs_between_two_directions() {
+        // "abc" left to right, then three Hebrew letters right to left: the
+        // first of them stands last on the line.
+        let glyph = |index: usize, x: f64, rtl| TextBox { x0: x, x1: x + 0.1, index, count: 1, rtl };
+        let boxes = [(0, 0.1, false), (1, 0.2, false), (2, 0.3, false), (3, 0.6, true), (4, 0.5, true), (5, 0.4, true)];
+        let boxes = boxes.map(|(index, x, rtl)| glyph(index, x, rtl)).to_vec();
+        let text = "abc\u{5d0}\u{5d1}\u{5d2}".to_owned();
+        let layer = TextLayer { lines: vec![TextLine { text, top: 0.1, bottom: 0.2, end: true, boxes, links: Vec::new() }] };
+        let extents = |term: &str| marks(&layer, term).iter().map(|rect| ((rect.x0 * 10.0).round(), (rect.x1 * 10.0).round())).collect::<Vec<_>>();
+        assert_eq!(extents("c\u{5d0}"), [(3.0, 4.0), (6.0, 7.0)]);
+        assert_eq!(extents("bc"), [(2.0, 4.0)]);
+        assert_eq!(extents("\u{5d0}\u{5d1}\u{5d2}"), [(4.0, 7.0)]);
     }
 }

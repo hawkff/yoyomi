@@ -14,6 +14,8 @@ fn check_reports_every_fixture() {
         eprintln!("skipped: antiword is not installed");
     }
     let expected = [
+        ("nested.cb7", "OK (5 pages;"),
+        ("nested.cbt", "OK (5 pages;"),
         ("nested.cbz", "OK (5 pages;"),
         ("paragraphs.doc", if antiword { "OK (1 pages;" } else { "antiword is not on PATH" }),
         ("solid-bmp.cbr", "OK (3 pages;"),
