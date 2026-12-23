@@ -1312,16 +1312,20 @@ fn a_sliding_strip_anchoring_again_releases_every_band_and_leases_no_pinned_id()
     assert!(h.settle(update).shown.is_some());
 }
 
+/// The kitty row at the top of a 10 x 9 viewport on `pages` pages of 25 rows
+/// after `scrolls`.
+fn kitty_top_after(pages: usize, scrolls: &[f64]) -> f64 {
+    let mut h = harness(Pages::new((0..pages).map(|i| rows_page(i, 80, 400)).collect()), Recorder::new(RendererKind::Kitty, CELL), false);
+    h.show(0, 0.0, request(10, 9));
+    for &rows in scrolls {
+        h.scroll(rows);
+    }
+    h.view().top / CELL.h
+}
+
 #[test]
 fn kitty_half_viewport_scrolls_add_up_to_a_whole_one() {
-    let top_after = |scrolls: &[f64]| {
-        let mut h = harness(Pages::new((0..4).map(|i| rows_page(i, 80, 400)).collect()), Recorder::new(RendererKind::Kitty, CELL), false);
-        h.show(0, 0.0, request(10, 9));
-        for &rows in scrolls {
-            h.scroll(rows);
-        }
-        h.view().top / CELL.h
-    };
+    let top_after = |scrolls: &[f64]| kitty_top_after(4, scrolls);
     assert_eq!(top_after(&[4.5, 4.5]), top_after(&[9.0]));
     assert_eq!(top_after(&[4.5, 4.5, -9.0]), 0.0);
     assert_eq!(top_after(&[4.5]).fract(), 0.0, "placeholder cells move in whole rows");
@@ -1330,14 +1334,7 @@ fn kitty_half_viewport_scrolls_add_up_to_a_whole_one() {
 #[test]
 fn kitty_drops_the_half_row_on_landing_at_an_end() {
     // Two pages of 25 rows under a 9-row viewport: the bottom is row 41.
-    let top_after = |scrolls: &[f64]| {
-        let mut h = harness(Pages::new((0..2).map(|i| rows_page(i, 80, 400)).collect()), Recorder::new(RendererKind::Kitty, CELL), false);
-        h.show(0, 0.0, request(10, 9));
-        for &rows in scrolls {
-            h.scroll(rows);
-        }
-        h.view().top / CELL.h
-    };
+    let top_after = |scrolls: &[f64]| kitty_top_after(2, scrolls);
     assert_eq!(top_after(&[36.0, 4.5]), 41.0, "half a viewport lands on the bottom");
     assert_eq!(top_after(&[36.0, 4.5, -9.0]), 32.0);
     assert_eq!(top_after(&[5.0, -4.5]), 0.0, "half a viewport lands on the top");
