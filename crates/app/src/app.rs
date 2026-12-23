@@ -831,21 +831,11 @@ impl App {
             "Q" => self.quit = Some(Quit::Save),
             "?" => self.help = true,
             "esc" => self.count.clear(),
-            "j" => {
-                let n = self.take_count(1);
-                self.turn(active, n as isize, 1.0);
-            }
-            "k" => {
-                let n = self.take_count(1);
-                self.turn(active, -(n as isize), 1.0);
-            }
-            "J" => {
-                let n = self.take_count(1);
-                self.turn(active, n as isize, 0.5);
-            }
-            "K" => {
-                let n = self.take_count(1);
-                self.turn(active, -(n as isize), 0.5);
+            "j" | "k" | "J" | "K" => {
+                // A count past `isize::MAX` turns as far as the largest one.
+                let n = isize::try_from(self.take_count(1)).unwrap_or(isize::MAX);
+                let fraction = if matches!(key, "j" | "k") { 1.0 } else { 0.5 };
+                self.turn(active, if matches!(key, "j" | "J") { n } else { -n }, fraction);
             }
             "g" => {
                 let n = self.take_count(1);
@@ -1022,14 +1012,14 @@ impl App {
         }
         let last = reader.book.len().saturating_sub(1) as isize;
         let page = pane.page as isize;
-        let mut delta = delta;
         let step = if spread { 2 } else { 1 };
+        let mut target = page.saturating_add(delta.saturating_mul(step));
         // Past the end, a spread keeps its pairing: it stops on the last
         // spread, not on a lone last page.
-        if spread && page + delta * step > last {
-            delta = (last - page) / step;
+        if spread && target > last {
+            target = page + (last - page) / step * step;
         }
-        self.go_to(i, (page + delta * step).max(0) as usize);
+        self.go_to(i, target.max(0) as usize);
     }
 
     fn go_to(&mut self, i: usize, page: usize) {
@@ -1892,16 +1882,20 @@ pub(crate) mod tests {
         assert_eq!(app.panes[0].page, 0, "turns stop at the first page");
         keys(&mut app, "3g");
         assert_eq!(app.panes[0].page, 2);
+        keys(&mut app, "12");
+        assert!(app.status_left().ends_with("  ·  12"));
+        press_code(&mut app, KeyCode::Esc);
+        keys(&mut app, "j");
+        assert_eq!(app.panes[0].page, 3, "esc clears a count");
     }
 
     #[test]
-    fn esc_clears_a_count() {
-        let mut app = reader(50);
-        keys(&mut app, "12");
-        assert!(app.status_left().ends_with("  ·  12"));
-        app.on_event(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))));
-        keys(&mut app, "j");
-        assert_eq!(app.panes[0].page, 1);
+    fn counts_past_isize_max_turn_to_an_end() {
+        let mut app = reader(5);
+        for (pressed, want) in [("3g18446744073709551615j", 4), ("3g9223372036854775808k", 0), ("3gs9223372036854775807j", 4)] {
+            keys(&mut app, pressed);
+            assert_eq!(app.panes[0].page, want, "{pressed}");
+        }
     }
 
     #[test]
